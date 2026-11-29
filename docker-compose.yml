@@ -1,0 +1,90 @@
+name: mq-study
+
+# Инфраструктура для всех этапов проекта.
+# Каждый сервис вынесен в отдельный compose-профиль, чтобы этапы можно
+# было запускать независимо:
+#   docker compose --profile postgres up -d          # этап 1 (сейчас)
+#   docker compose --profile postgres --profile rabbitmq up -d   # этап 2+
+#   docker compose --profile kafka up -d             # этап 5+
+#   docker compose --profile observability up -d     # этап 8
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: mq-study-postgres
+    profiles: [postgres]
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: orderdb
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Создаёт дополнительные БД (paymentdb, позже inventorydb)
+      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d orderdb"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # --- Этап 2: RabbitMQ -------------------------------------------------
+  # rabbitmq:
+  #   image: rabbitmq:3.13-management-alpine
+  #   container_name: mq-study-rabbitmq
+  #   profiles: [rabbitmq]
+  #   ports:
+  #     - "5672:5672"    # AMQP
+  #     - "15672:15672"  # management UI: http://localhost:15672 (guest/guest)
+  #   healthcheck:
+  #     test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+  #     interval: 10s
+  #     timeout: 5s
+  #     retries: 10
+
+  # --- Этап 5: Apache Kafka (KRaft, без ZooKeeper) ----------------------
+  # kafka:
+  #   image: confluentinc/cp-kafka:7.6.1
+  #   container_name: mq-study-kafka
+  #   profiles: [kafka]
+  #   ports:
+  #     - "9092:9092"
+  #   environment:
+  #     KAFKA_NODE_ID: 1
+  #     KAFKA_PROCESS_ROLES: broker,controller
+  #     KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+  #     KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+  #     KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+  #     KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+  #     KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+  #     KAFKA_LOG_DIRS: /var/lib/kafka/data
+  #     CLUSTER_ID: mqstudycluster01
+  #   healthcheck:
+  #     test: ["CMD-SHELL", "kafka-topics.sh --bootstrap-server localhost:9092 --list"]
+  #     interval: 10s
+  #     timeout: 10s
+  #     retries: 10
+
+  # --- Этап 8: Observability --------------------------------------------
+  # prometheus:
+  #   image: prom/prometheus:v2.53.0
+  #   container_name: mq-study-prometheus
+  #   profiles: [observability]
+  #   ports:
+  #     - "9090:9090"
+  #   volumes:
+  #     - ./infra/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+  #
+  # grafana:
+  #   image: grafana/grafana:11.1.0
+  #   container_name: mq-study-grafana
+  #   profiles: [observability]
+  #   ports:
+  #     - "3000:3000"
+  #   volumes:
+  #     - ./infra/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+  #     - ./infra/observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+
+volumes:
+  pgdata:

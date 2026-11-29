@@ -1,0 +1,31 @@
+server:
+  port: 8081
+
+spring:
+  application:
+    name: payment-service
+  datasource:
+    url: jdbc:postgresql://localhost:5432/paymentdb
+    username: app
+    password: app
+  jpa:
+    hibernate:
+      ddl-auto: validate   # схема только из Flyway-миграций
+    open-in-view: false
+  flyway:
+    # свой каталог миграций: в E2E-тесте order-service живёт в той же JVM
+    # и его V1 на classpath нельзя смешивать со своим
+    locations: classpath:db/migration/payment
+  mvc:
+    problemdetails:
+      enabled: true
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+
+logging:
+  level:
+    com.example.mq: INFO
