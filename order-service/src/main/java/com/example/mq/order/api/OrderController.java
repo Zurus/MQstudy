@@ -8,6 +8,7 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -24,10 +25,19 @@ public class OrderController {
         this.orderService = orderService;
     }
 
-    /** Создать заказ и синхронно провести платёж (этап 1). */
+    /**
+     * Создать заказ (этап 2: асинхронно). Возвращает 201 со статусом CREATED;
+     * статус PAID придёт позже, когда платёж будет проведён по событию.
+     *
+     * Заголовок X-Correlation-Id (необязательный): сквозной id сценария,
+     * который пройдёт через все события. Если не задан — сгенерируется новый.
+     */
     @PostMapping
-    public ResponseEntity<OrderResponse> create(@Valid @RequestBody CreateOrderRequest request) {
-        return ResponseEntity.status(HttpStatus.CREATED).body(orderService.createOrder(request));
+    public ResponseEntity<OrderResponse> create(@Valid @RequestBody CreateOrderRequest request,
+                                                @RequestHeader(value = "X-Correlation-Id",
+                                                        required = false) String correlationId) {
+        return ResponseEntity.status(HttpStatus.CREATED)
+                .body(orderService.createOrder(request, correlationId));
     }
 
     @GetMapping("/{id}")

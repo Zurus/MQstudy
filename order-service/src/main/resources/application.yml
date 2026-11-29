@@ -16,15 +16,16 @@ spring:
     # свой каталог миграций: в E2E-тесте payment-service живёт в той же JVM
     # и его V1 на classpath нельзя смешивать со своим
     locations: classpath:db/migration/order
+  rabbitmq:
+    # подключение к брокеру — через переменные окружения (по умолчанию localhost/app,
+    # как в docker-compose, профиль rabbitmq)
+    host: ${RABBITMQ_HOST:localhost}
+    port: ${RABBITMQ_PORT:5672}
+    username: ${RABBITMQ_USER:app}
+    password: ${RABBITMQ_PASSWORD:app}
   mvc:
     problemdetails:
       enabled: true
-
-app:
-  payment-service:
-    base-url: http://localhost:8081
-    connect-timeout-ms: 2000
-    read-timeout-ms: 5000
 
 management:
   endpoints:

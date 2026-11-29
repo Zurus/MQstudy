@@ -1,31 +1,34 @@
 package com.example.mq.order.service;
 
+import com.example.mq.common.OrderCreatedEvent;
+import com.example.mq.common.PaymentCompletedEvent;
 import com.example.mq.order.api.CreateOrderRequest;
 import com.example.mq.order.api.NotFoundException;
 import com.example.mq.order.api.OrderResponse;
 import com.example.mq.order.domain.Order;
 import com.example.mq.order.domain.OrderStatus;
+import com.example.mq.order.events.OrderEventPublisher;
 import com.example.mq.order.persistence.OrderRepository;
-import com.example.mq.order.payment.PaymentClient;
-import com.example.mq.common.PaymentRequest;
-import com.example.mq.common.PaymentResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
-import org.springframework.web.client.RestClientException;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.util.StringUtils;
 
 import java.util.List;
 import java.util.UUID;
 
 /**
- * Логика заказа.
+ * Логика заказа (этап 2 — асинхронная интеграция через RabbitMQ).
  *
- * ВАЖНО (учебный момент, раскрывается в README): createOrder() намеренно
- * НЕ обёрнута в одну транзакцию. Заказ сначала фиксируется в БД со статусом
- * CREATED (отдельная транзакция repository.save), потом идёт HTTP-вызов в
- * payment-service, потом статус обновляется ВТОРОЙ транзакцией.
- * Это «две независимые записи» — проблема, которую на этапах 2-4 будем
- * решать асинхронно (события, outbox).
+ * createOrder(): заказ фиксируется в БД со статусом CREATED и публикуется
+ * событие OrderCreated. Платёж пройдёт ПОЗЖЕ — когда payment-service
+ * обработает событие и ответит PaymentCompleted (см. handlePaymentCompleted).
+ * Ответ клиенту возвращается сразу, статус PAID приходит асинхронно.
+ *
+ * Учебное замечание: запись заказа и публикация события — это ВСЁ ЕЩЁ две
+ * независимые операции (БД + брокер). Если падает брокер, заказ останется
+ * CREATED без события. Глобальную консистентность («outbox») делаем на этапе 4.
  */
 @Service
 public class OrderService {
@@ -33,41 +36,61 @@ public class OrderService {
     private static final Logger log = LoggerFactory.getLogger(OrderService.class);
 
     private final OrderRepository repository;
-    private final PaymentClient paymentClient;
+    private final OrderEventPublisher orderEvents;
     private final OrderMapper mapper;
 
-    public OrderService(OrderRepository repository, PaymentClient paymentClient, OrderMapper mapper) {
+    public OrderService(OrderRepository repository, OrderEventPublisher orderEvents,
+                        OrderMapper mapper) {
         this.repository = repository;
-        this.paymentClient = paymentClient;
+        this.orderEvents = orderEvents;
         this.mapper = mapper;
     }
 
-    public OrderResponse createOrder(CreateOrderRequest request) {
-        // 1) Зафиксируем заказ CREATED — отдельная транзакция, уже закоммичена.
+    /**
+     * Создаёт заказ CREATED и публикует OrderCreated.
+     *
+     * @param correlationId id сценария из заголовка X-Correlation-Id;
+     *                      если не передан — генерируется новый
+     */
+    public OrderResponse createOrder(CreateOrderRequest request, String correlationId) {
         Order order = repository.save(Order.create(request.customerId(), request.amount()));
+        String cid = StringUtils.hasText(correlationId)
+                ? correlationId.trim()
+                : UUID.randomUUID().toString();
 
-        // 2) Синхронный HTTP-вызов в payment-service.
-        PaymentResponse payment;
-        try {
-            payment = paymentClient.createPayment(new PaymentRequest(order.getId(), order.getAmount()));
-        } catch (RestClientException e) {
-            // payment-service недоступен / вернул 4xx-5xx.
-            // Этап 1: не оставляем заказ «висеть» — помечаем FAILED (в проде
-            // здесь были бы retry/очередь — см. этапы 2-4).
-            log.error("Payment service error for order {}: {}", order.getId(), e.getMessage());
-            order.markFailed();
-            return mapper.toResponse(repository.save(order));
-        }
+        OrderCreatedEvent event = OrderCreatedEvent.forOrder(
+                order.getId(), order.getCustomerId(), order.getAmount(), cid);
+        orderEvents.publishOrderCreated(event);
 
-        // 3) Обновим статус — вторая транзакция.
-        switch (payment.status()) {
-            case COMPLETED -> order.markPaid();
-            case FAILED -> order.markFailed();
-            case PENDING -> log.warn(
-                    "Payment {} for order {} is PENDING; order stays CREATED (not expected in stage 1)",
-                    payment.id(), order.getId());
+        log.info("Order {} created (CREATED), OrderCreated published (correlationId={})",
+                order.getId(), cid);
+        return mapper.toResponse(order);
+    }
+
+    /**
+     * Обработка PaymentCompleted: CREATED -> PAID.
+     * Повторное событие и неизвестные заказы просто логируются (этап 2:
+     * ни DLQ, ни явной идемпотентности ещё нет — этапы 3-4).
+     */
+    @Transactional
+    public void handlePaymentCompleted(PaymentCompletedEvent event) {
+        Order order = repository.findById(event.orderId()).orElse(null);
+        if (order == null) {
+            log.warn("PaymentCompleted for unknown order {} (eventId={}, correlationId={}); "
+                    + "message acked and discarded (no DLQ in stage 2)",
+                    event.orderId(), event.eventId(), event.correlationId());
+            return;
         }
-        return mapper.toResponse(repository.save(order));
+        if (order.getStatus() != OrderStatus.CREATED) {
+            log.info("Order {} is already {}; ignoring PaymentCompleted (eventId={}, "
+                    + "correlationId={})",
+                    order.getId(), order.getStatus(), event.eventId(), event.correlationId());
+            return;
+        }
+        order.markPaid();
+        repository.save(order);
+        log.info("Order {} -> PAID (PaymentCompleted eventId={}, correlationId={})",
+                order.getId(), event.eventId(), event.correlationId());
     }
 
     public OrderResponse getOrder(UUID id) {

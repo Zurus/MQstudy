@@ -30,18 +30,25 @@ services:
       retries: 10
 
   # --- Этап 2: RabbitMQ -------------------------------------------------
-  # rabbitmq:
-  #   image: rabbitmq:3.13-management-alpine
-  #   container_name: mq-study-rabbitmq
-  #   profiles: [rabbitmq]
-  #   ports:
-  #     - "5672:5672"    # AMQP
-  #     - "15672:15672"  # management UI: http://localhost:15672 (guest/guest)
-  #   healthcheck:
-  #     test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
-  #     interval: 10s
-  #     timeout: 5s
-  #     retries: 10
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    container_name: mq-study-rabbitmq
+    profiles: [rabbitmq]
+    environment:
+      # учётка для подключения сервисов (сервисы читают её через
+      # RABBITMQ_USER / RABBITMQ_PASSWORD, по умолчанию app/app)
+      RABBITMQ_DEFAULT_USER: app
+      RABBITMQ_DEFAULT_PASS: app
+    ports:
+      - "5672:5672"    # AMQP
+      - "15672:15672"  # management UI: http://localhost:15672 (app/app)
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
 
   # --- Этап 5: Apache Kafka (KRaft, без ZooKeeper) ----------------------
   # kafka:
@@ -88,3 +95,4 @@ services:
 
 volumes:
   pgdata:
+  rabbitmq_data:

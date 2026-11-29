@@ -14,6 +14,7 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.DockerClientFactory;
 import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.containers.RabbitMQContainer;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.math.BigDecimal;
@@ -23,7 +24,8 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Интеграция REST API payment-service + PostgreSQL (Testcontainers) + Flyway.
+ * Интеграция REST API payment-service + PostgreSQL (Testcontainers) + Flyway
+ * + RabbitMQ (Testcontainers: контекст приложения включает AMQP-listener).
  * Без Docker-демона тесты класса пропускаются автоматически.
  */
 @Testcontainers(disabledWithoutDocker = true)
@@ -33,9 +35,13 @@ class PaymentApiIntegrationTest {
     static final PostgreSQLContainer<?> PG =
             new PostgreSQLContainer<>("postgres:16-alpine").withDatabaseName("paymentdb");
 
+    static final RabbitMQContainer RABBIT =
+            new RabbitMQContainer("rabbitmq:3.13-management-alpine");
+
     static {
         if (DockerClientFactory.instance().isDockerAvailable()) {
             PG.start();
+            RABBIT.start();
         }
     }
 
@@ -44,13 +50,20 @@ class PaymentApiIntegrationTest {
         registry.add("spring.datasource.url", PG::getJdbcUrl);
         registry.add("spring.datasource.username", PG::getUsername);
         registry.add("spring.datasource.password", PG::getPassword);
+        registry.add("spring.rabbitmq.host", RABBIT::getHost);
+        registry.add("spring.rabbitmq.port", RABBIT::getAmqpPort);
+        registry.add("spring.rabbitmq.username", () -> "guest");
+        registry.add("spring.rabbitmq.password", () -> "guest");
     }
 
     @Autowired
     private TestRestTemplate rest;
 
     @AfterAll
-    static void stopPg() {
+    static void stopContainers() {
+        if (RABBIT.isRunning()) {
+            RABBIT.stop();
+        }
         if (PG.isRunning()) {
             PG.stop();
         }

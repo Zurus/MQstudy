@@ -1,31 +1,37 @@
 package com.example.mq.order.service;
 
+import com.example.mq.common.OrderCreatedEvent;
+import com.example.mq.common.PaymentCompletedEvent;
 import com.example.mq.order.api.CreateOrderRequest;
 import com.example.mq.order.api.NotFoundException;
 import com.example.mq.order.api.OrderResponse;
 import com.example.mq.order.domain.Order;
 import com.example.mq.order.domain.OrderStatus;
+import com.example.mq.order.events.OrderEventPublisher;
 import com.example.mq.order.persistence.OrderRepository;
-import com.example.mq.order.payment.PaymentClient;
-import com.example.mq.common.PaymentResponse;
-import com.example.mq.common.PaymentStatus;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.web.client.ResourceAccessException;
 
 import java.math.BigDecimal;
-import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+/**
+ * Unit-тесты OrderService (этап 2): создание заказа + публикация OrderCreated,
+ * обработка PaymentCompleted (CREATED -> PAID).
+ */
 @ExtendWith(MockitoExtension.class)
 class OrderServiceTest {
 
@@ -33,7 +39,7 @@ class OrderServiceTest {
     private OrderRepository repository;
 
     @Mock
-    private PaymentClient paymentClient;
+    private OrderEventPublisher orderEvents;
 
     private OrderService service;
 
@@ -42,61 +48,99 @@ class OrderServiceTest {
 
     @BeforeEach
     void setUp() {
-        service = new OrderService(repository, paymentClient, new OrderMapper());
+        service = new OrderService(repository, orderEvents, new OrderMapper());
     }
 
-    private PaymentResponse payment(PaymentStatus status) {
-        return new PaymentResponse(UUID.randomUUID(), orderId, amount, status, Instant.now());
+    private PaymentCompletedEvent paymentCompleted(UUID id) {
+        return PaymentCompletedEvent.forPayment(UUID.randomUUID(), id, amount, "corr-1");
     }
 
     @Test
-    void createOrder_whenPaymentCompleted_orderBecomesPaid() {
+    void createOrder_shouldSaveCreatedAndPublishOrderCreated() {
         when(repository.save(any(Order.class))).thenAnswer(inv -> inv.getArgument(0));
-        when(paymentClient.createPayment(any())).thenReturn(payment(PaymentStatus.COMPLETED));
 
-        OrderResponse response = service.createOrder(new CreateOrderRequest("customer-1", amount));
+        OrderResponse response = service.createOrder(
+                new CreateOrderRequest("customer-1", amount), "corr-1");
 
-        assertThat(response.status()).isEqualTo(OrderStatus.PAID);
+        // заказ сохраняется со статусом CREATED, ответ возвращается сразу (асинхронный поток)
+        assertThat(response.status()).isEqualTo(OrderStatus.CREATED);
         assertThat(response.customerId()).isEqualTo("customer-1");
         assertThat(response.amount()).isEqualByComparingTo(amount);
+
+        // и публикуется событие OrderCreated со всеми полями контракта
+        ArgumentCaptor<OrderCreatedEvent> captor = ArgumentCaptor.forClass(OrderCreatedEvent.class);
+        verify(orderEvents).publishOrderCreated(captor.capture());
+        OrderCreatedEvent event = captor.getValue();
+        assertThat(event.eventId()).isNotNull();
+        assertThat(event.orderId()).isEqualTo(response.id());
+        assertThat(event.customerId()).isEqualTo("customer-1");
+        assertThat(event.amount()).isEqualByComparingTo(amount);
+        assertThat(event.occurredAt()).isNotNull();
+        assertThat(event.correlationId()).isEqualTo("corr-1");
     }
 
     @Test
-    void createOrder_whenPaymentFailed_orderBecomesFailed() {
+    void createOrder_whenNoCorrelationIdHeader_shouldGenerateNew() {
         when(repository.save(any(Order.class))).thenAnswer(inv -> inv.getArgument(0));
-        when(paymentClient.createPayment(any())).thenReturn(payment(PaymentStatus.FAILED));
 
-        OrderResponse response = service.createOrder(new CreateOrderRequest("customer-1", amount));
+        service.createOrder(new CreateOrderRequest("customer-1", amount), null);
 
-        assertThat(response.status()).isEqualTo(OrderStatus.FAILED);
+        ArgumentCaptor<OrderCreatedEvent> captor = ArgumentCaptor.forClass(OrderCreatedEvent.class);
+        verify(orderEvents).publishOrderCreated(captor.capture());
+        // correlationId из заголовка не пришёл -> сгенерирован новый, не пустой
+        assertThat(captor.getValue().correlationId()).isNotBlank();
     }
 
     @Test
-    void createOrder_whenPaymentServiceDown_orderBecomesFailed() {
+    void createOrder_whenBlankCorrelationIdHeader_shouldGenerateNew() {
         when(repository.save(any(Order.class))).thenAnswer(inv -> inv.getArgument(0));
-        when(paymentClient.createPayment(any()))
-                .thenThrow(new ResourceAccessException("Connection refused"));
 
-        OrderResponse response = service.createOrder(new CreateOrderRequest("customer-1", amount));
+        service.createOrder(new CreateOrderRequest("customer-1", amount), "   ");
 
-        assertThat(response.status()).isEqualTo(OrderStatus.FAILED);
+        ArgumentCaptor<OrderCreatedEvent> captor = ArgumentCaptor.forClass(OrderCreatedEvent.class);
+        verify(orderEvents).publishOrderCreated(captor.capture());
+        assertThat(captor.getValue().correlationId()).isNotBlank();
     }
 
     @Test
-    void createOrder_whenPaymentPending_orderStaysCreated() {
+    void handlePaymentCompleted_whenOrderCreated_shouldMarkPaid() {
+        Order order = Order.create("customer-1", amount);
+        when(repository.findById(order.getId())).thenReturn(Optional.of(order));
         when(repository.save(any(Order.class))).thenAnswer(inv -> inv.getArgument(0));
-        when(paymentClient.createPayment(any())).thenReturn(payment(PaymentStatus.PENDING));
 
-        OrderResponse response = service.createOrder(new CreateOrderRequest("customer-1", amount));
+        service.handlePaymentCompleted(paymentCompleted(order.getId()));
 
-        assertThat(response.status()).isEqualTo(OrderStatus.CREATED);
+        assertThat(order.getStatus()).isEqualTo(OrderStatus.PAID);
+        verify(repository).save(order);
+    }
+
+    @Test
+    void handlePaymentCompleted_whenOrderMissing_shouldNotThrow() {
+        when(repository.findById(any(UUID.class))).thenReturn(Optional.empty());
+
+        // неизвестный заказ: событие логируется и просто ack'ится (DLQ — этап 3)
+        service.handlePaymentCompleted(paymentCompleted(UUID.randomUUID()));
+
+        verify(repository, never()).save(any(Order.class));
+    }
+
+    @Test
+    void handlePaymentCompleted_whenOrderAlreadyPaid_shouldIgnore() {
+        Order order = Order.create("customer-1", amount);
+        order.markPaid();
+        when(repository.findById(order.getId())).thenReturn(Optional.of(order));
+
+        service.handlePaymentCompleted(paymentCompleted(order.getId()));
+
+        assertThat(order.getStatus()).isEqualTo(OrderStatus.PAID);
+        verify(repository, never()).save(any(Order.class));
     }
 
     @Test
     void getOrder_whenExists_shouldReturn() {
         Order order = Order.create("customer-1", amount);
         order.markPaid();
-        when(repository.findById(order.getId())).thenReturn(java.util.Optional.of(order));
+        when(repository.findById(order.getId())).thenReturn(Optional.of(order));
 
         OrderResponse response = service.getOrder(order.getId());
 
@@ -105,7 +149,7 @@ class OrderServiceTest {
 
     @Test
     void getOrder_whenMissing_shouldThrowNotFound() {
-        when(repository.findById(any(UUID.class))).thenReturn(java.util.Optional.empty());
+        when(repository.findById(any(UUID.class))).thenReturn(Optional.empty());
 
         assertThatThrownBy(() -> service.getOrder(UUID.randomUUID()))
                 .isInstanceOf(NotFoundException.class)
@@ -121,7 +165,6 @@ class OrderServiceTest {
         List<OrderResponse> response = service.listOrders();
 
         assertThat(response).hasSize(2);
-        // сервис сохраняет порядок, который дал repository (сортировка — ответственность репозитория)
         assertThat(response).extracting(OrderResponse::customerId)
                 .containsExactly("customer-1", "customer-2");
     }
