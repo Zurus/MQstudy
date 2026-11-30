@@ -2,6 +2,7 @@ package com.example.mq.order.service;
 
 import com.example.mq.common.OrderCreatedEvent;
 import com.example.mq.common.PaymentCompletedEvent;
+import com.example.mq.common.errors.EventPublishException;
 import com.example.mq.order.api.CreateOrderRequest;
 import com.example.mq.order.api.NotFoundException;
 import com.example.mq.order.api.OrderResponse;
@@ -24,6 +25,7 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -100,6 +102,25 @@ class OrderServiceTest {
         ArgumentCaptor<OrderCreatedEvent> captor = ArgumentCaptor.forClass(OrderCreatedEvent.class);
         verify(orderEvents).publishOrderCreated(captor.capture());
         assertThat(captor.getValue().correlationId()).isNotBlank();
+    }
+
+    @Test
+    void createOrder_whenBrokerDoesNotConfirm_shouldPropagateAndOrderStaysCreated() {
+        when(repository.save(any(Order.class))).thenAnswer(inv -> inv.getArgument(0));
+        doThrow(new EventPublishException("OrderCreated not confirmed by broker"))
+                .when(orderEvents).publishOrderCreated(any());
+
+        // publisher confirms: публикация не подтверждена -> событие не считается
+        // доставленным, сбой идёт наверх (REST получит 500)
+        assertThatThrownBy(() -> service.createOrder(
+                new CreateOrderRequest("customer-1", amount), "corr-1"))
+                .isInstanceOf(EventPublishException.class);
+
+        // учебный эффект отсутствия outbox'а: заказ закоммичен CREATED, а события
+        // в брокере нет (расхождение БД и MQ — чиним на этапе 4)
+        ArgumentCaptor<Order> captor = ArgumentCaptor.forClass(Order.class);
+        verify(repository).save(captor.capture());
+        assertThat(captor.getValue().getStatus()).isEqualTo(OrderStatus.CREATED);
     }
 
     @Test

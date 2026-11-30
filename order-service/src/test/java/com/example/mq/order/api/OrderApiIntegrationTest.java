@@ -214,9 +214,10 @@ class OrderApiIntegrationTest {
     }
 
     @Test
-    void createOrder_whenGatewayFails_orderStaysCreatedAndPaymentFailed() {
+    void createOrder_whenGatewayTransientlyDown_shouldRetryAndSucceedWithoutDuplicates() throws Exception {
         TestRestTemplate paymentRest = new TestRestTemplate();
         try {
+            // шлюз временно недоступен (TransientException -> retry-очередь с backoff)
             assertThat(paymentRest.exchange(
                     paymentBaseUrl + "/internal/simulator/fail-all", HttpMethod.POST, null, Void.class)
                     .getStatusCode().value()).isEqualTo(204);
@@ -228,12 +229,22 @@ class OrderApiIntegrationTest {
             assertThat(created.getStatusCode().value()).isEqualTo(201);
             String orderId = created.getBody().get("id").toString();
 
-            // платёж пройдёт по событию и упадёт: платёж FAILED,
-            // PaymentCompleted НЕ публикуется -> заказ остаётся CREATED (этап 2)
-            await().atMost(10, TimeUnit.SECONDS).pollInterval(200, TimeUnit.MILLISECONDS)
-                    .until(() -> "FAILED".equals(paymentStatus(orderId)));
-            assertThat(rest.getForEntity("/api/orders/" + orderId, Map.class).getBody()
-                    .get("status")).isEqualTo("CREATED");
+            // даём первой попытке упасть (TTL первой retry-задержки = 1s),
+            // затем «чиним» шлюз
+            Thread.sleep(1500);
+            paymentRest.exchange(paymentBaseUrl + "/internal/simulator/fail-all",
+                    HttpMethod.DELETE, null, Void.class);
+
+            // на одной из следующих доставок (2s, 4s) шлюз уже доступен:
+            // платёж COMPLETED, заказ PAID
+            await().atMost(30, TimeUnit.SECONDS).pollInterval(300, TimeUnit.MILLISECONDS)
+                    .until(() -> "PAID".equals(
+                            rest.getForEntity("/api/orders/" + orderId, Map.class).getBody()
+                                    .get("status")));
+
+            assertPaymentStatus(orderId, "COMPLETED");
+            // retry был идемпотентным: ровно одна запись платежа на заказ
+            assertThat(paymentRowCount(orderId)).isEqualTo(1);
         } finally {
             paymentRest.exchange(paymentBaseUrl + "/internal/simulator/fail-all",
                     HttpMethod.DELETE, null, Void.class);
@@ -297,6 +308,19 @@ class OrderApiIntegrationTest {
             ps.setObject(1, UUID.fromString(orderId));
             try (ResultSet rs = ps.executeQuery()) {
                 return rs.next() ? rs.getString(1) : null;
+            }
+        } catch (Exception e) {
+            throw new AssertionError("Cannot inspect paymentdb", e);
+        }
+    }
+
+    private int paymentRowCount(String orderId) {
+        try (Connection c = DriverManager.getConnection(paymentJdbcUrl(), PG.getUsername(), PG.getPassword());
+             PreparedStatement ps = c.prepareStatement("SELECT count(*) FROM payments WHERE order_id = ?")) {
+            ps.setObject(1, UUID.fromString(orderId));
+            try (ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                return rs.getInt(1);
             }
         } catch (Exception e) {
             throw new AssertionError("Cannot inspect paymentdb", e);

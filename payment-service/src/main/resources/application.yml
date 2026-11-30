@@ -23,6 +23,9 @@ spring:
     port: ${RABBITMQ_PORT:5672}
     username: ${RABBITMQ_USER:app}
     password: ${RABBITMQ_PASSWORD:app}
+#   (publisher confirms работают на уровне AMQP-протокола в ConfirmingPublisher —
+#    см. app.mq.confirm-timeout ниже; свойство spring.rabbitmq.publisher-confirm-type
+#    не используется)
   mvc:
     problemdetails:
       enabled: true
@@ -36,3 +39,11 @@ management:
 logging:
   level:
     com.example.mq: INFO
+
+# Поведение сообщений (этап 3): retry с exponential backoff и publisher confirm
+app:
+  mq:
+    retry:
+      max-retries: 3      # сколько раз перепослать после первой неудачи
+      backoff-base: 1s    # задержка = base * 2^attempt -> 1s, 2s, 4s
+    confirm-timeout: 5s   # ожидание publisher confirm брокера

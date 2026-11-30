@@ -2,14 +2,16 @@ package com.example.mq.payment.service;
 
 import com.example.mq.common.OrderCreatedEvent;
 import com.example.mq.common.PaymentCompletedEvent;
+import com.example.mq.common.PaymentRequest;
+import com.example.mq.common.PaymentResponse;
+import com.example.mq.common.PaymentStatus;
+import com.example.mq.common.errors.NonRetryableException;
+import com.example.mq.common.errors.TransientException;
 import com.example.mq.payment.api.NotFoundException;
 import com.example.mq.payment.domain.Payment;
 import com.example.mq.payment.events.PaymentEventPublisher;
 import com.example.mq.payment.persistence.PaymentRepository;
 import com.example.mq.payment.simulator.PaymentSimulator;
-import com.example.mq.common.PaymentRequest;
-import com.example.mq.common.PaymentResponse;
-import com.example.mq.common.PaymentStatus;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -18,16 +20,24 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+/**
+ * Unit-тесты PaymentService (этап 3): событийный путь с idempotency-skip,
+ * transient/non-retryable ошибки, и ручной REST-платёж.
+ */
 @ExtendWith(MockitoExtension.class)
 class PaymentServiceTest {
 
@@ -52,20 +62,28 @@ class PaymentServiceTest {
         return OrderCreatedEvent.forOrder(orderId, "customer-1", new BigDecimal(amount), correlationId);
     }
 
-    // ---------- этап 2: событийный поток ----------
+    // ---------- событийный поток ----------
 
     @Test
     void handleOrderCreated_whenGatewayOk_shouldCompleteAndPublishPaymentCompleted() {
         when(repository.findByOrderId(orderId)).thenReturn(Optional.empty());
-        when(repository.save(any(Payment.class))).thenAnswer(inv -> inv.getArgument(0));
+        List<PaymentStatus> savedStatuses = new ArrayList<>();
+        // фиксируем статус в МОМЕНТ save (Payment — mutable-сущность,
+        // captor поймал бы одну и ту же ссылку дважды)
+        when(repository.save(any(Payment.class))).thenAnswer(inv -> {
+            Payment p = inv.getArgument(0);
+            savedStatuses.add(p.getStatus());
+            return p;
+        });
 
         service.handleOrderCreated(orderCreated("100.00", "corr-7"));
 
-        // платёж: PENDING -> COMPLETED, тот же orderId
+        // два save: PENDING (до шлюза, закоммичен — retry найдёт) и COMPLETED (после)
+        assertThat(savedStatuses).containsExactly(PaymentStatus.PENDING, PaymentStatus.COMPLETED);
         ArgumentCaptor<Payment> paymentCaptor = ArgumentCaptor.forClass(Payment.class);
-        verify(repository).save(paymentCaptor.capture());
-        assertThat(paymentCaptor.getValue().getStatus()).isEqualTo(PaymentStatus.COMPLETED);
-        assertThat(paymentCaptor.getValue().getOrderId()).isEqualTo(orderId);
+        verify(repository, times(2)).save(paymentCaptor.capture());
+        Payment payment = paymentCaptor.getValue();
+        assertThat(payment.getOrderId()).isEqualTo(orderId);
 
         // опубликован PaymentCompleted с переносом correlationId
         ArgumentCaptor<PaymentCompletedEvent> eventCaptor =
@@ -81,10 +99,13 @@ class PaymentServiceTest {
     }
 
     @Test
-    void handleOrderCreated_whenDuplicate_shouldSkipWithoutPublish() {
-        when(repository.findByOrderId(orderId))
-                .thenReturn(Optional.of(Payment.start(orderId, new BigDecimal("100.00"))));
+    void handleOrderCreated_whenDuplicateCompleted_shouldSkipWithoutPublish() {
+        Payment completed = Payment.start(orderId, new BigDecimal("100.00"));
+        completed.complete();
+        when(repository.findByOrderId(orderId)).thenReturn(Optional.of(completed));
 
+        // redelivery (crash до ack, дубль из retry): платёж уже COMPLETED
+        // -> идемпотентный skip: ни save, ни повторный PaymentCompleted
         service.handleOrderCreated(orderCreated("100.00", "corr-7"));
 
         verify(repository, never()).save(any(Payment.class));
@@ -92,17 +113,71 @@ class PaymentServiceTest {
     }
 
     @Test
-    void handleOrderCreated_whenSimulatorFails_shouldFailWithoutPublish() {
-        simulator.failAll();
+    void handleOrderCreated_whenDuplicateFailed_shouldSkipWithoutPublish() {
+        Payment failed = Payment.start(orderId, new BigDecimal("100.00"));
+        failed.fail();
+        when(repository.findByOrderId(orderId)).thenReturn(Optional.of(failed));
+
+        // платёж уже отклонён шлюзом (NonRetryable) — повторять бессмысленно
+        service.handleOrderCreated(orderCreated("100.00", "corr-7"));
+
+        verify(repository, never()).save(any(Payment.class));
+        verify(paymentEvents, never()).publishPaymentCompleted(any());
+    }
+
+    @Test
+    void handleOrderCreated_whenDuplicatePending_shouldReprocess() {
+        Payment pending = Payment.start(orderId, new BigDecimal("100.00"));
+        when(repository.findByOrderId(orderId)).thenReturn(Optional.of(pending));
+        when(repository.save(any(Payment.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        // PENDING = предыдущая попытка не завершилась (transient) — пробуем снова,
+        // НО тот же платёж (не создаём дубль)
+        service.handleOrderCreated(orderCreated("100.00", "corr-7"));
+
+        ArgumentCaptor<Payment> captor = ArgumentCaptor.forClass(Payment.class);
+        verify(repository).save(captor.capture());
+        assertThat(captor.getValue().getId()).isEqualTo(pending.getId());
+        assertThat(captor.getValue().getStatus()).isEqualTo(PaymentStatus.COMPLETED);
+        verify(paymentEvents).publishPaymentCompleted(any());
+    }
+
+    @Test
+    void handleOrderCreated_whenGatewayDown_shouldKeepPendingAndThrowTransient() {
+        simulator.gatewayDown();
         when(repository.findByOrderId(orderId)).thenReturn(Optional.empty());
         when(repository.save(any(Payment.class))).thenAnswer(inv -> inv.getArgument(0));
 
-        service.handleOrderCreated(orderCreated("100.00", "corr-7"));
+        // шлюз временно недоступен: платёж остаётся PENDING,
+        // TransientException уходит наверх (listener решит: retry/DLQ)
+        assertThatThrownBy(() -> service.handleOrderCreated(orderCreated("100.00", "corr-7")))
+                .isInstanceOf(TransientException.class);
 
-        ArgumentCaptor<Payment> paymentCaptor = ArgumentCaptor.forClass(Payment.class);
-        verify(repository).save(paymentCaptor.capture());
-        assertThat(paymentCaptor.getValue().getStatus()).isEqualTo(PaymentStatus.FAILED);
-        // этапа 2: события PaymentFailed ещё нет
+        ArgumentCaptor<Payment> captor = ArgumentCaptor.forClass(Payment.class);
+        verify(repository).save(captor.capture());
+        assertThat(captor.getValue().getStatus()).isEqualTo(PaymentStatus.PENDING);
+        verify(paymentEvents, never()).publishPaymentCompleted(any());
+    }
+
+    @Test
+    void handleOrderCreated_whenDeclined_shouldFailAndThrowNonRetryable() {
+        simulator.declineAll();
+        when(repository.findByOrderId(orderId)).thenReturn(Optional.empty());
+        List<PaymentStatus> savedStatuses = new ArrayList<>();
+        when(repository.save(any(Payment.class))).thenAnswer(inv -> {
+            Payment p = inv.getArgument(0);
+            savedStatuses.add(p.getStatus());
+            return p;
+        });
+
+        // шлюз отклонил: платёж FAILED (закоммичено), NonRetryableException наверх
+        // (listener направит сообщение сразу в DLQ)
+        assertThatThrownBy(() -> service.handleOrderCreated(orderCreated("100.00", "corr-7")))
+                .isInstanceOf(NonRetryableException.class);
+
+        // PENDING (до шлюза) -> FAILED (отклонение закоммичено)
+        assertThat(savedStatuses).containsExactly(PaymentStatus.PENDING, PaymentStatus.FAILED);
+        verify(repository, times(2)).save(any(Payment.class));
         verify(paymentEvents, never()).publishPaymentCompleted(any());
     }
 
@@ -123,8 +198,21 @@ class PaymentServiceTest {
     }
 
     @Test
-    void createPayment_whenSimulatorFails_shouldFail() {
-        simulator.failAll();
+    void createPayment_whenGatewayDown_shouldFailClientMayRetryViaHttp() {
+        simulator.gatewayDown();
+        when(repository.save(any(Payment.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        // у REST нет retry-очереди: любой сбой -> FAILED в ответе,
+        // клиент может просто повторить запрос
+        PaymentResponse response = service.createPayment(
+                new PaymentRequest(orderId, new BigDecimal("100.00")));
+
+        assertThat(response.status()).isEqualTo(PaymentStatus.FAILED);
+    }
+
+    @Test
+    void createPayment_whenDeclined_shouldFail() {
+        simulator.declineAll();
         when(repository.save(any(Payment.class))).thenAnswer(inv -> inv.getArgument(0));
 
         PaymentResponse response = service.createPayment(

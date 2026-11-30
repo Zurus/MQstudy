@@ -69,15 +69,16 @@ public class OrderService {
 
     /**
      * Обработка PaymentCompleted: CREATED -> PAID.
-     * Повторное событие и неизвестные заказы просто логируются (этап 2:
-     * ни DLQ, ни явной идемпотентности ещё нет — этапы 3-4).
+     * Повторное событие и неизвестные заказы просто логируются и ack'ятся
+     * (идемпотентно: повтор не ломает состояние). Ошибки доставки/обработки
+     * (retry, DLQ) обрабатываются уровнем выше — в PaymentCompletedListener.
      */
     @Transactional
     public void handlePaymentCompleted(PaymentCompletedEvent event) {
         Order order = repository.findById(event.orderId()).orElse(null);
         if (order == null) {
             log.warn("PaymentCompleted for unknown order {} (eventId={}, correlationId={}); "
-                    + "message acked and discarded (no DLQ in stage 2)",
+                    + "message will be acked and discarded (no order to update)",
                     event.orderId(), event.eventId(), event.correlationId());
             return;
         }

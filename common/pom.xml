@@ -31,6 +31,29 @@
             <groupId>com.fasterxml.jackson.datatype</groupId>
             <artifactId>jackson-datatype-jsr310</artifactId>
         </dependency>
+        <!--
+            Ядро Spring Boot для @ConfigurationProperties (MqProperties, этап 3).
+            Лёгкая зависимость: без веб-стекa и автонастройки.
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot</artifactId>
+        </dependency>
+        <!--
+            Этап 3: publisher confirms на уровне AMQP-протокола (ConfirmingPublisher):
+            channel.confirmSelect() + waitForConfirms() из amqp-client,
+            ConnectionFactory из spring-rabbit. Сами сервисы получают эти
+            зависимости через spring-boot-starter-amqp — здесь они нужны, чтобы
+            общая ConfirmingPublisher-обёртка жила в common.
+        -->
+        <dependency>
+            <groupId>org.springframework.amqp</groupId>
+            <artifactId>spring-rabbit</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.rabbitmq</groupId>
+            <artifactId>amqp-client</artifactId>
+        </dependency>
 
         <dependency>
             <groupId>org.springframework.boot</groupId>

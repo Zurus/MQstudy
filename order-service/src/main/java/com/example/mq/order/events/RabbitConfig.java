@@ -1,6 +1,8 @@
 package com.example.mq.order.events;
 
+import com.example.mq.common.MqProperties;
 import com.example.mq.common.RabbitConstants;
+import com.example.mq.common.publishing.ConfirmingPublisher;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.amqp.core.Binding;
 import org.springframework.amqp.core.BindingBuilder;
@@ -12,26 +14,39 @@ import org.springframework.amqp.rabbit.connection.ConnectionFactory;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.amqp.support.converter.Jackson2JsonMessageConverter;
 import org.springframework.amqp.support.converter.MessageConverter;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
+import java.util.Map;
+
 /**
- * AMQP-настройки order-service (этап 2).
+ * AMQP-настройки order-service (этап 3: retry + DLQ + publisher confirms).
  *
  * order-service в этой топологии И producer (OrderCreated),
  * И consumer (PaymentCompleted).
  *
- * Упрощение этапа 2: ОБА сервиса объявляют общую топологию целиком
- * (exchange + обе очереди + оба binding) — идентичные объявления не конфликтуют,
- * а очередь существует, даже если «чужой» сервис не запущен (см. тест
- * OrderApiWithoutConsumerIntegrationTest). Кто и что должен объявлять
- * «правильно» — обсудим на этапе с Kafka.
+ * Топология (объявляется ОБА сервисами целиком — идентичные объявления
+ * не конфликтуют; упрощение этапов 2-3):
  *
- * Jackson2JsonMessageConverter — события сериализуются в JSON
- * (стандартным ObjectMapper Spring Boot: Instant -> ISO-8601, BigDecimal -> число).
- * Publisher confirms, транзакции AMQP и durability сообщений — этапы 3-4.
+ *   orders.exchange (topic)
+ *     ├── order.created           -> payments.order-created   [DLX: orders.exchange.dlx]
+ *     ├── payment.completed       -> orders.payment-completed [DLX: orders.exchange.dlx]
+ *     ├── order.created.retry     -> payments.order-created.retry [TTL -> orders.exchange / order.created]
+ *     └── payment.completed.retry -> orders.payment-completed.retry [TTL -> orders.exchange / payment.completed]
+ *
+ *   orders.exchange.dlx (topic)
+ *     ├── order.created.dlq       -> orders.dlq
+ *     └── payment.completed.dlq   -> orders.dlq
+ *
+ * Jackson2JsonMessageConverter — события в JSON.
+ *
+ * Publisher confirms (этап 3) работают на уровне AMQP-протокола:
+ * {@link ConfirmingPublisher} открывает канал, включает confirmSelect()
+ * и ждёт подтверждения брокера после basicPublish().
  */
 @Configuration
+@EnableConfigurationProperties(MqProperties.class)
 public class RabbitConfig {
 
     @Bean
@@ -42,10 +57,23 @@ public class RabbitConfig {
     @Bean
     public RabbitTemplate rabbitTemplate(ConnectionFactory connectionFactory,
                                          MessageConverter messageConverter) {
+        // RabbitTemplate используется для служебных операций (spy-очереди в тестах
+        // и т.п.). Публикация событий идёт через ConfirmingPublisher
+        // (publisher confirms на уровне AMQP-протокола).
         RabbitTemplate template = new RabbitTemplate(connectionFactory);
         template.setMessageConverter(messageConverter);
         return template;
     }
+
+    /** Публикатор с publisher confirms — единственный путь отправки событий. */
+    @Bean
+    public ConfirmingPublisher confirmingPublisher(ConnectionFactory connectionFactory,
+                                                   MqProperties properties,
+                                                   ObjectMapper objectMapper) {
+        return new ConfirmingPublisher(connectionFactory, properties, objectMapper);
+    }
+
+    // ---------- exchange'и ----------
 
     @Bean
     public TopicExchange ordersExchange() {
@@ -53,9 +81,50 @@ public class RabbitConfig {
     }
 
     @Bean
-    public Queue orderCreatedQueue() {
-        return QueueBuilder.durable(RabbitConstants.ORDER_CREATED_QUEUE).build();
+    public TopicExchange deadLetterExchange() {
+        return ExchangeBuilder.topicExchange(RabbitConstants.DLX).durable(true).build();
     }
+
+    // ---------- основные очереди (dead-letter в DLX) ----------
+
+    @Bean
+    public Queue orderCreatedQueue() {
+        return new Queue(RabbitConstants.ORDER_CREATED_QUEUE, true, false, false, Map.of(
+                "x-dead-letter-exchange", RabbitConstants.DLX,
+                "x-dead-letter-routing-key", RabbitConstants.ORDER_CREATED_DLQ_ROUTING_KEY));
+    }
+
+    @Bean
+    public Queue paymentCompletedQueue() {
+        return new Queue(RabbitConstants.PAYMENT_COMPLETED_QUEUE, true, false, false, Map.of(
+                "x-dead-letter-exchange", RabbitConstants.DLX,
+                "x-dead-letter-routing-key", RabbitConstants.PAYMENT_COMPLETED_DLQ_ROUTING_KEY));
+    }
+
+    // ---------- retry-очереди (TTL -> обратно в основной exchange) ----------
+
+    @Bean
+    public Queue orderCreatedRetryQueue() {
+        return new Queue(RabbitConstants.ORDER_CREATED_RETRY_QUEUE, true, false, false, Map.of(
+                "x-dead-letter-exchange", RabbitConstants.EXCHANGE,
+                "x-dead-letter-routing-key", RabbitConstants.ORDER_CREATED_ROUTING_KEY));
+    }
+
+    @Bean
+    public Queue paymentCompletedRetryQueue() {
+        return new Queue(RabbitConstants.PAYMENT_COMPLETED_RETRY_QUEUE, true, false, false, Map.of(
+                "x-dead-letter-exchange", RabbitConstants.EXCHANGE,
+                "x-dead-letter-routing-key", RabbitConstants.PAYMENT_COMPLETED_ROUTING_KEY));
+    }
+
+    // ---------- dead-letter queue ----------
+
+    @Bean
+    public Queue deadLetterQueue() {
+        return QueueBuilder.durable(RabbitConstants.DLQ).build();
+    }
+
+    // ---------- bindings основного потока ----------
 
     @Bean
     public Binding orderCreatedBinding() {
@@ -65,14 +134,41 @@ public class RabbitConfig {
     }
 
     @Bean
-    public Queue paymentCompletedQueue() {
-        return QueueBuilder.durable(RabbitConstants.PAYMENT_COMPLETED_QUEUE).build();
-    }
-
-    @Bean
     public Binding paymentCompletedBinding() {
         return BindingBuilder.bind(paymentCompletedQueue())
                 .to(ordersExchange())
                 .with(RabbitConstants.PAYMENT_COMPLETED_ROUTING_KEY);
+    }
+
+    // ---------- bindings retry-потока ----------
+
+    @Bean
+    public Binding orderCreatedRetryBinding() {
+        return BindingBuilder.bind(orderCreatedRetryQueue())
+                .to(ordersExchange())
+                .with(RabbitConstants.ORDER_CREATED_RETRY_ROUTING_KEY);
+    }
+
+    @Bean
+    public Binding paymentCompletedRetryBinding() {
+        return BindingBuilder.bind(paymentCompletedRetryQueue())
+                .to(ordersExchange())
+                .with(RabbitConstants.PAYMENT_COMPLETED_RETRY_ROUTING_KEY);
+    }
+
+    // ---------- bindings DLQ ----------
+
+    @Bean
+    public Binding dlqOrderCreatedBinding() {
+        return BindingBuilder.bind(deadLetterQueue())
+                .to(deadLetterExchange())
+                .with(RabbitConstants.ORDER_CREATED_DLQ_ROUTING_KEY);
+    }
+
+    @Bean
+    public Binding dlqPaymentCompletedBinding() {
+        return BindingBuilder.bind(deadLetterQueue())
+                .to(deadLetterExchange())
+                .with(RabbitConstants.PAYMENT_COMPLETED_DLQ_ROUTING_KEY);
     }
 }
