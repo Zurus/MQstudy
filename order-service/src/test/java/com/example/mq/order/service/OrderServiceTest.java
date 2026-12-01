@@ -1,8 +1,11 @@
 package com.example.mq.order.service;
 
+import com.example.mq.common.OrderCancelledEvent;
 import com.example.mq.common.OrderCreatedEvent;
+import com.example.mq.common.OrderPaidEvent;
 import com.example.mq.common.PaymentCompletedEvent;
 import com.example.mq.common.errors.EventPublishException;
+import com.example.mq.order.api.ConflictException;
 import com.example.mq.order.api.CreateOrderRequest;
 import com.example.mq.order.api.NotFoundException;
 import com.example.mq.order.api.OrderResponse;
@@ -31,8 +34,9 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * Unit-тесты OrderService (этап 2): создание заказа + публикация OrderCreated,
- * обработка PaymentCompleted (CREATED -> PAID).
+ * Unit-тесты OrderService (этапы 2-4): создание заказа + публикация OrderCreated,
+ * обработка PaymentCompleted (CREATED -> PAID + OrderPaid), отмена заказа
+ * (CREATED -> CANCELLED + OrderCancelled).
  */
 @ExtendWith(MockitoExtension.class)
 class OrderServiceTest {
@@ -117,14 +121,14 @@ class OrderServiceTest {
                 .isInstanceOf(EventPublishException.class);
 
         // учебный эффект отсутствия outbox'а: заказ закоммичен CREATED, а события
-        // в брокере нет (расхождение БД и MQ — чиним на этапе 4)
+        // в брокере нет (расхождение БД и MQ — чиним на этапе 5)
         ArgumentCaptor<Order> captor = ArgumentCaptor.forClass(Order.class);
         verify(repository).save(captor.capture());
         assertThat(captor.getValue().getStatus()).isEqualTo(OrderStatus.CREATED);
     }
 
     @Test
-    void handlePaymentCompleted_whenOrderCreated_shouldMarkPaid() {
+    void handlePaymentCompleted_whenOrderCreated_shouldMarkPaidAndPublishOrderPaid() {
         Order order = Order.create("customer-1", amount);
         when(repository.findById(order.getId())).thenReturn(Optional.of(order));
         when(repository.save(any(Order.class))).thenAnswer(inv -> inv.getArgument(0));
@@ -133,6 +137,14 @@ class OrderServiceTest {
 
         assertThat(order.getStatus()).isEqualTo(OrderStatus.PAID);
         verify(repository).save(order);
+
+        // этап 4: переход в PAID публикует OrderPaid (notification + audit)
+        ArgumentCaptor<OrderPaidEvent> captor = ArgumentCaptor.forClass(OrderPaidEvent.class);
+        verify(orderEvents).publishOrderPaid(captor.capture());
+        OrderPaidEvent paid = captor.getValue();
+        assertThat(paid.orderId()).isEqualTo(order.getId());
+        assertThat(paid.amount()).isEqualByComparingTo(amount);
+        assertThat(paid.correlationId()).isEqualTo("corr-1");
     }
 
     @Test
@@ -143,10 +155,11 @@ class OrderServiceTest {
         service.handlePaymentCompleted(paymentCompleted(UUID.randomUUID()));
 
         verify(repository, never()).save(any(Order.class));
+        verify(orderEvents, never()).publishOrderPaid(any());
     }
 
     @Test
-    void handlePaymentCompleted_whenOrderAlreadyPaid_shouldIgnore() {
+    void handlePaymentCompleted_whenOrderAlreadyPaid_shouldIgnoreAndNotPublishOrderPaid() {
         Order order = Order.create("customer-1", amount);
         order.markPaid();
         when(repository.findById(order.getId())).thenReturn(Optional.of(order));
@@ -155,6 +168,63 @@ class OrderServiceTest {
 
         assertThat(order.getStatus()).isEqualTo(OrderStatus.PAID);
         verify(repository, never()).save(any(Order.class));
+        // идемпотентность: повтор PaymentCompleted не публикует второй OrderPaid
+        verify(orderEvents, never()).publishOrderPaid(any());
+    }
+
+    // ---------- отмена заказа (этап 4) ----------
+
+    @Test
+    void cancelOrder_whenCreated_shouldCancelAndPublishOrderCancelled() {
+        Order order = Order.create("customer-1", amount, "corr-cancel-1");
+        when(repository.findById(order.getId())).thenReturn(Optional.of(order));
+        when(repository.save(any(Order.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        OrderResponse response = service.cancelOrder(order.getId());
+
+        assertThat(order.getStatus()).isEqualTo(OrderStatus.CANCELLED);
+        assertThat(response.status()).isEqualTo(OrderStatus.CANCELLED);
+
+        // событие OrderCancelled уходит с тем же correlationId, что и OrderCreated
+        ArgumentCaptor<OrderCancelledEvent> captor =
+                ArgumentCaptor.forClass(OrderCancelledEvent.class);
+        verify(orderEvents).publishOrderCancelled(captor.capture());
+        assertThat(captor.getValue().orderId()).isEqualTo(order.getId());
+        assertThat(captor.getValue().correlationId()).isEqualTo("corr-cancel-1");
+    }
+
+    @Test
+    void cancelOrder_whenAlreadyCancelled_shouldBeIdempotentNoOp() {
+        Order order = Order.create("customer-1", amount, "corr-cancel-2");
+        order.markCancelled();
+        when(repository.findById(order.getId())).thenReturn(Optional.of(order));
+
+        OrderResponse response = service.cancelOrder(order.getId());
+
+        assertThat(response.status()).isEqualTo(OrderStatus.CANCELLED);
+        verify(repository, never()).save(any(Order.class));
+        verify(orderEvents, never()).publishOrderCancelled(any());
+    }
+
+    @Test
+    void cancelOrder_whenPaid_shouldThrowConflict() {
+        Order order = Order.create("customer-1", amount);
+        order.markPaid();
+        when(repository.findById(order.getId())).thenReturn(Optional.of(order));
+
+        assertThatThrownBy(() -> service.cancelOrder(order.getId()))
+                .isInstanceOf(ConflictException.class)
+                .hasMessageContaining("PAID");
+
+        verify(orderEvents, never()).publishOrderCancelled(any());
+    }
+
+    @Test
+    void cancelOrder_whenUnknown_shouldThrowNotFound() {
+        when(repository.findById(any(UUID.class))).thenReturn(Optional.empty());
+
+        assertThatThrownBy(() -> service.cancelOrder(UUID.randomUUID()))
+                .isInstanceOf(NotFoundException.class);
     }
 
     @Test

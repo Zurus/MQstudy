@@ -22,6 +22,9 @@
     <modules>
         <module>common</module>
         <module>payment-service</module>
+        <module>inventory-service</module>
+        <module>notification-service</module>
+        <module>audit-service</module>
         <module>order-service</module>
     </modules>
 

@@ -84,13 +84,32 @@
         </dependency>
 
         <!--
-            Только для E2E-теста: order-service поднимает реальный payment-service
-            в тестовой JVM (SpringApplicationBuilder); интеграция — через общего
-            RabbitMQ из Testcontainers.
+            Только для E2E-тестов: order-service поднимает реальные consumer'ы
+            (payment, inventory, notification, audit) в тестовой JVM
+            (SpringApplicationBuilder); интеграция — через общего RabbitMQ
+            из Testcontainers.
         -->
         <dependency>
             <groupId>com.example.mq</groupId>
             <artifactId>payment-service</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.example.mq</groupId>
+            <artifactId>inventory-service</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.example.mq</groupId>
+            <artifactId>notification-service</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.example.mq</groupId>
+            <artifactId>audit-service</artifactId>
             <version>${project.version}</version>
             <scope>test</scope>
         </dependency>

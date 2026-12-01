@@ -33,19 +33,26 @@ public class GlobalExceptionHandler {
         return problem;
     }
 
+    @ExceptionHandler(ConflictException.class)
+    public ProblemDetail handleConflict(ConflictException ex) {
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, ex.getMessage());
+        problem.setTitle("State conflict");
+        return problem;
+    }
+
     /**
-     * Этап 3 (publisher confirms): событие OrderCreated не подтверждено брокером.
-     * Заказ уже закоммичен в БД со статусом CREATED — клиент видит 500 и понимает,
-     * что доставка события не гарантирована («молчаливой» потери нет).
-     * Полное решение расхождения БД/брокер — outbox (этап 4).
+     * Этап 3 (publisher confirms): событие не подтверждено брокером.
+     * Закоммиченное состояние заказа остаётся прежним — клиент видит 500 и
+     * понимает, что доставка события не гарантирована («молчаливой» потери нет).
+     * Полное решение расхождения БД/брокер — outbox (этап 5).
      */
     @ExceptionHandler(EventPublishException.class)
     public ProblemDetail handleEventPublish(EventPublishException ex) {
         log.error("Event was not confirmed by the broker: {}", ex.getMessage());
         ProblemDetail problem = ProblemDetail.forStatusAndDetail(
                 HttpStatus.INTERNAL_SERVER_ERROR,
-                "Order is created (CREATED), but the OrderCreated event was not confirmed "
-                        + "by the broker: " + ex.getMessage());
+                "Order state is committed, but the event was not confirmed by the broker: "
+                        + ex.getMessage());
         problem.setTitle("Event not confirmed by broker");
         return problem;
     }

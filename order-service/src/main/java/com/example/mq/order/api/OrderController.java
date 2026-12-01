@@ -49,4 +49,14 @@ public class OrderController {
     public List<OrderResponse> list() {
         return orderService.listOrders();
     }
+
+    /**
+     * Отменить заказ (этап 4). CREATED → CANCELLED + событие OrderCancelled
+     * (topic + audit-копия через fanout). Повторный вызов при CANCELLED —
+     * идемпотентный no-op (200). PAID/FAILED → 409 Conflict.
+     */
+    @PostMapping("/{id}/cancel")
+    public OrderResponse cancel(@PathVariable UUID id) {
+        return orderService.cancelOrder(id);
+    }
 }

@@ -110,4 +110,52 @@ class EventJsonTest {
             assertPaymentCompletedEquals(paymentCompleted, p);
         }).doesNotThrowAnyException();
     }
+
+    // ---------- события этапа 4 ----------
+
+    @Test
+    void orderPaidAndOrderCancelled_serializeToExpectedJson() throws Exception {
+        UUID orderId = UUID.randomUUID();
+
+        OrderPaidEvent paid = OrderPaidEvent.forOrder(orderId, new BigDecimal("77.77"), "corr-9");
+        JsonNode paidNode = mapper.valueToTree(paid);
+        assertThat(paidNode.fieldNames()).toIterable().containsExactlyInAnyOrder(
+                "eventId", "orderId", "amount", "occurredAt", "correlationId");
+        assertThat(paidNode.path("orderId").asText()).isEqualTo(orderId.toString());
+        assertThat(paidNode.path("amount").isNumber()).isTrue();
+        assertThat(Instant.parse(paidNode.path("occurredAt").asText())).isEqualTo(paid.occurredAt());
+        OrderPaidEvent paidBack = mapper.readValue(paidNode.toString(), OrderPaidEvent.class);
+        assertThat(paidBack).isEqualTo(paid);
+
+        OrderCancelledEvent cancelled = OrderCancelledEvent.forOrder(orderId, "corr-9");
+        JsonNode cancelledNode = mapper.valueToTree(cancelled);
+        assertThat(cancelledNode.fieldNames()).toIterable().containsExactlyInAnyOrder(
+                "eventId", "orderId", "occurredAt", "correlationId");
+        OrderCancelledEvent cancelledBack = mapper.readValue(
+                cancelledNode.toString(), OrderCancelledEvent.class);
+        assertThat(cancelledBack).isEqualTo(cancelled);
+    }
+
+    @Test
+    void inventoryEvents_serializeToExpectedJson() throws Exception {
+        UUID orderId = UUID.randomUUID();
+
+        InventoryReservedEvent reserved = InventoryReservedEvent.forOrder(orderId, "corr-3");
+        JsonNode reservedNode = mapper.valueToTree(reserved);
+        assertThat(reservedNode.fieldNames()).toIterable().containsExactlyInAnyOrder(
+                "eventId", "orderId", "occurredAt", "correlationId");
+        InventoryReservedEvent reservedBack = mapper.readValue(
+                reservedNode.toString(), InventoryReservedEvent.class);
+        assertThat(reservedBack).isEqualTo(reserved);
+
+        InventoryFailedEvent failed =
+                InventoryFailedEvent.forOrder(orderId, "out of stock", "corr-3");
+        JsonNode failedNode = mapper.valueToTree(failed);
+        assertThat(failedNode.fieldNames()).toIterable().containsExactlyInAnyOrder(
+                "eventId", "orderId", "reason", "occurredAt", "correlationId");
+        assertThat(failedNode.path("reason").asText()).isEqualTo("out of stock");
+        InventoryFailedEvent failedBack = mapper.readValue(
+                failedNode.toString(), InventoryFailedEvent.class);
+        assertThat(failedBack).isEqualTo(failed);
+    }
 }

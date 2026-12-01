@@ -1,53 +1,91 @@
 package com.example.mq.common;
 
 /**
- * Общая топология RabbitMQ проекта (этап 3: retry + DLQ).
+ * Общая топология RabbitMQ проекта (этапы 3-4: retry + DLQ + маршрутизация).
+ *
+ * <p>Этап 4: ВТРИ типа exchange'ей, каждый делает свою работу:
  *
  * <pre>
- * orders.exchange (topic)                                  orders.exchange.dlx (topic)
- *   ├── order.created        -> payments.order-created      ├── order.created.dlq     ┐
- *   ├── payment.completed    -> orders.payment-completed    └── payment.completed.dlq ├──> orders.dlq
- *   ├── order.created.retry  -> payments.order-created.retry (TTL -> обратно в orders.exchange)
- *   └── payment.completed.retry -> orders.payment-completed.retry (TTL -> обратно в orders.exchange)
+ * orders.direct (DIRECT) — точное совпадение binding key:
+ *   └── [order.created]        -> payments.order-created
+ *
+ * orders.exchange (TOPIC) — доменный «автобус» событий, паттерны по точкам:
+ *   ├── [order.created]        -> inventory.order-created
+ *   ├── [order.created]        -> notifications.order-events   (1 из 2 bindings)
+ *   ├── [order.paid]           -> notifications.order-events   (2 из 2 bindings)
+ *   ├── [payment.completed]    -> orders.payment-completed
+ *   ├── [order.created.retry]  -> payments.order-created.retry (TTL -> обратно, DLX: orders.direct)
+ *   ├── [payment.completed.retry] -> orders.payment-completed.retry (TTL -> обратно, DLX: orders.exchange)
+ *   └── order.cancelled / inventory.* — копий в functional-очереди нет
+ *       (на topic-exchange они «недороутятся», но audit получает их через fanout)
+ *
+ * orders.fanout (FANOUT) — «копия всем», routing key игнорируется:
+ *   └── (любой)                -> audit.events
+ *
+ * orders.exchange.dlx (TOPIC) — dead-letter (этап 3):
+ *   ├── [order.created.dlq]    -> orders.dlq
+ *   └── [payment.completed.dlq]-> orders.dlq
  * </pre>
  *
- * Retry: при transient-ошибке consumer НЕ requeue'ит сообщение обратно в
- * основную очередь (был бы «горячий» цикл), а публикует его копию в
- * retry-очередь с per-message TTL (exponential backoff). TTL истёк —
- * брокер сам «выдавит» сообщение (dead letter) обратно в основную очередь
- * через orders.exchange. Счётчик попыток — заголовок x-retry-count.
+ * <p>Retry/DLQ (этап 3): при transient-ошибке consumer публикует копию в
+ * retry-очередь с per-message TTL (exponential backoff); TTL истёк — брокер
+ * dead-letter'ит её обратно (DLX retry-очереди) в основную очередь.
+ * Счётчик попыток — заголовок x-retry-count; исчерпанные/non-retryable — в DLQ.
  *
- * DLQ: main-очереди имеют x-dead-letter-exchange = orders.exchange.dlx.
- * Сообщение, отклонённое с requeue=false (non-retryable ошибка или
- * исчерпанные retry), попадает в orders.dlq, откуда его читает
- * DeadLetterListener (логирует).
- *
- * Упрощение этапов 2-3: ОБА сервиса объявляют всю топологию целиком —
- * идентичные объявления не конфликтуют, и очереди существуют, даже если
- * «чужой» сервис не запущен.
+ * <p>Топология объявляется ОБЩИМ классом {@link com.example.mq.common.rabbit.RabbitTopology}
+ * (импортится каждым сервисом) — идентичные объявления не конфликтуют, и
+ * очереди существуют, даже если «чужой» сервис не запущен.
  */
 public final class RabbitConstants {
 
     private RabbitConstants() {
     }
 
-    // ---------- exchange'и ----------
+    // ---------- exchange'и (3 типа + DLX) ----------
 
-    /** Основной topic-exchange проекта. */
+    /** Topic-exchange: доменный «автобус» событий (паттерны по точкам). */
     public static final String EXCHANGE = "orders.exchange";
 
-    /** Dead-letter exchange: сюда идут «умершие» сообщения основных очередей. */
+    /** Direct exchange: точное совпадение binding key (платежи). */
+    public static final String EXCHANGE_DIRECT = "orders.direct";
+
+    /** Fanout exchange: копия КАЖДОГО события всем связанным очередям (audit). */
+    public static final String EXCHANGE_FANOUT = "orders.fanout";
+
+    /** Dead-letter exchange (этап 3): сюда идут «умершие» сообщения основных очередей. */
     public static final String DLX = "orders.exchange.dlx";
 
-    // ---------- основной поток ----------
+    // ---------- события заказов (routing keys) ----------
 
     public static final String ORDER_CREATED_ROUTING_KEY = "order.created";
-    public static final String ORDER_CREATED_QUEUE = "payments.order-created";
+    public static final String ORDER_PAID_ROUTING_KEY = "order.paid";
+    public static final String ORDER_CANCELLED_ROUTING_KEY = "order.cancelled";
 
     public static final String PAYMENT_COMPLETED_ROUTING_KEY = "payment.completed";
+
+    // ---------- события инвентаря (routing keys) ----------
+
+    public static final String INVENTORY_RESERVED_ROUTING_KEY = "inventory.reserved";
+    public static final String INVENTORY_FAILED_ROUTING_KEY = "inventory.failed";
+
+    // ---------- очереди: основной поток ----------
+
+    /** payment-service: только order.created (через DIRECT exchange). */
+    public static final String ORDER_CREATED_QUEUE = "payments.order-created";
+
+    /** order-service: payment.completed. */
     public static final String PAYMENT_COMPLETED_QUEUE = "orders.payment-completed";
 
-    // ---------- retry-очереди (TTL -> обратно в EXCHANGE) ----------
+    /** inventory-service: только order.created (через TOPIC exchange). */
+    public static final String INVENTORY_QUEUE = "inventory.order-created";
+
+    /** notification-service: order.created И order.paid (два binding'а на TOPIC). */
+    public static final String NOTIFICATIONS_QUEUE = "notifications.order-events";
+
+    /** audit-service: копия всех событий (FANOUT). */
+    public static final String AUDIT_QUEUE = "audit.events";
+
+    // ---------- retry-очереди (TTL -> обратно в функциональный exchange) ----------
 
     public static final String ORDER_CREATED_RETRY_ROUTING_KEY = "order.created.retry";
     public static final String ORDER_CREATED_RETRY_QUEUE = "payments.order-created.retry";
@@ -55,7 +93,7 @@ public final class RabbitConstants {
     public static final String PAYMENT_COMPLETED_RETRY_ROUTING_KEY = "payment.completed.retry";
     public static final String PAYMENT_COMPLETED_RETRY_QUEUE = "orders.payment-completed.retry";
 
-    // ---------- dead-letter ----------
+    // ---------- dead-letter (этап 3) ----------
 
     public static final String DLQ = "orders.dlq";
 
@@ -66,4 +104,11 @@ public final class RabbitConstants {
 
     /** Счётчик повторных попыток (int). Ставится retry-публикацией. */
     public static final String RETRY_COUNT_HEADER = "x-retry-count";
+
+    /**
+     * Заголовок Jackson2JsonMessageConverter с полным именем класса события
+     * (используется для распознания типа в «полиглотных» очередях,
+     * например notifications.order-events получает два разных события).
+     */
+    public static final String TYPE_ID_HEADER = "__TypeId__";
 }

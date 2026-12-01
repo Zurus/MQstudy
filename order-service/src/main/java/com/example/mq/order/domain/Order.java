@@ -29,6 +29,13 @@ public class Order {
     @Column(nullable = false)
     private OrderStatus status;
 
+    /**
+     * Сквозной id сценария (этап 4): хранится в заказе, чтобы последующие
+     * события (OrderCancelled) шли с тем же correlationId, что и OrderCreated.
+     */
+    @Column(name = "correlation_id", nullable = false)
+    private String correlationId;
+
     @Column(name = "created_at", nullable = false)
     private Instant createdAt;
 
@@ -40,18 +47,24 @@ public class Order {
     }
 
     private Order(UUID id, String customerId, BigDecimal amount, OrderStatus status,
-                  Instant createdAt, Instant updatedAt) {
+                  String correlationId, Instant createdAt, Instant updatedAt) {
         this.id = id;
         this.customerId = customerId;
         this.amount = amount;
         this.status = status;
+        this.correlationId = correlationId;
         this.createdAt = createdAt;
         this.updatedAt = updatedAt;
     }
 
     public static Order create(String customerId, BigDecimal amount) {
+        return create(customerId, amount, UUID.randomUUID().toString());
+    }
+
+    public static Order create(String customerId, BigDecimal amount, String correlationId) {
         Instant now = Instant.now();
-        return new Order(UUID.randomUUID(), customerId, amount, OrderStatus.CREATED, now, now);
+        return new Order(UUID.randomUUID(), customerId, amount, OrderStatus.CREATED,
+                correlationId, now, now);
     }
 
     public void markPaid() {
@@ -83,6 +96,10 @@ public class Order {
 
     public OrderStatus getStatus() {
         return status;
+    }
+
+    public String getCorrelationId() {
+        return correlationId;
     }
 
     public Instant getCreatedAt() {

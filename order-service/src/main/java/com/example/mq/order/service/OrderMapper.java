@@ -13,6 +13,7 @@ public class OrderMapper {
                 order.getCustomerId(),
                 order.getAmount(),
                 order.getStatus(),
+                order.getCorrelationId(),
                 order.getCreatedAt(),
                 order.getUpdatedAt());
     }

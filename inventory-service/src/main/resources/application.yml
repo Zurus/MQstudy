@@ -1,0 +1,48 @@
+spring:
+  application:
+    name: inventory-service
+
+  datasource:
+    url: jdbc:postgresql://${POSTGRES_HOST:localhost}:${POSTGRES_PORT:5432}/${POSTGRES_DB:inventorydb}
+    username: ${POSTGRES_USER:app}
+    password: ${POSTGRES_PASSWORD:app}
+    hikari:
+      maximum-pool-size: 10
+
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+
+  flyway:
+    enabled: true
+    locations: classpath:db/migration/inventory
+
+  rabbitmq:
+    host: ${RABBITMQ_HOST:localhost}
+    port: ${RABBITMQ_PORT:5672}
+    username: ${RABBITMQ_USER:app}
+    password: ${RABBITMQ_PASSWORD:app}
+    # Этап 4: consumer'ы упрощённые (auto-ack), listener-настройки не нужны
+
+server:
+  port: 8082
+
+app:
+  mq:
+    # Публикатор с publisher confirms (этап 3): таймаут ожидания подтверждения
+    confirm-timeout: 5s
+    # retry-параметры в этом сервисе не используются (consumer без retry/DLQ)
+    retry:
+      max-retries: 3
+      backoff-base: 1s
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+
+logging:
+  level:
+    com.example.mq.inventory: INFO

@@ -11,13 +11,14 @@ partitions/keys/consumer groups, идемпотентность, saga, набл�
 | 0 | ТЗ, план, доменная модель, события, REST API, план тестов | ✅ (согласован в переписке) |
 | 1 | HTTP-фундамент: order-service + payment-service, PostgreSQL, JPA, Flyway | ✅ |
 | 2 | RabbitMQ: producer/consumer, exchange, queue, binding, manual ack | ✅ |
-| **3** | **RabbitMQ: надёжность — manual ack, retry с backoff, DLQ, publisher confirms** | ✅ **текущий** |
-| 4 | Transactional outbox (publisher confirms уже есть с этапа 3), идемпотентность в БД | ⏳ |
-| 5 | Kafka: topics, partitions, keys, consumer groups | ⏳ |
-| 6 | Kafka: дубли, идемпотентность, DLQ | ⏳ |
-| 7 | Saga с компенсациями + inventory-service | ⏳ |
-| 8 | Наблюдаемость: Micrometer, Prometheus, Grafana | ⏳ |
-| 9 | (опц.) notification-service, финальная полировка | ⏳ |
+| 3 | RabbitMQ: надёжность — manual ack, retry с backoff, DLQ, publisher confirms | ✅ |
+| **4** | **RabbitMQ: routing — direct, topic, fanout (платежи — direct, доменные события — topic, аудит — fanout)** | ✅ **текущий** |
+| 5 | Transactional outbox (publisher confirms уже есть с этапа 3), идемпотентность в БД | ⏳ |
+| 6 | Kafka: topics, partitions, keys, consumer groups | ⏳ |
+| 7 | Kafka: дубли, идемпотентность, DLQ | ⏳ |
+| 8 | Saga с компенсациями | ⏳ |
+| 9 | Наблюдаемость: Micrometer, Prometheus, Grafana | ⏳ |
+| 10 | (опц.) финальная полировка | ⏳ |
 
 Каждый этап — git-тег `stage-N`, независимо запускаемый, с зелёными тестами.
 
@@ -26,7 +27,7 @@ partitions/keys/consumer groups, идемпотентность, saga, набл�
 Java 17, Spring Boot 3.3, Maven (multi-module), PostgreSQL 16, **RabbitMQ 3.13
 (management UI)**, Docker Compose, JUnit 5, Testcontainers.
 
-## Архитектура (этап 2 — асинхронная интеграция через RabbitMQ; надёжность — в разделе «Этап 3»)
+## Архитектура (этап 2 — асинхронная интеграция через RabbitMQ; надёжность — в разделе «Этап 3»; routing — в разделе «Этап 4»)
 
 ```
  ┌─────────┐  POST /api/orders            ┌─────────────────────────────────────┐
@@ -626,6 +627,240 @@ unit-тесты исполняются — сборка не падает.
 - [x] **Иерархия ошибок**: `TransientException` (пример: шлюз временно down), `NonRetryableException` (пример: шлюз отклонил платёж), `PoisonMessageException` (битый JSON) в common.
 - [x] README: manual ack, `basicAck`, `basicNack`, requeue, retry, DLQ, publisher confirms; сценарии (consumer упал до ack, исключение в consumer'е, redelivery, retry исчерпаны, сбой публикации); validation-команды.
 - [x] Тесты: успешная обработка + ack; transient → retry; retry исчерпаны → DLQ; non-retryable → сразу DLQ; publisher confirm; сбой публикации без молчаливой потери; идемпотентность redelivery (уникальность платежа).
-- [x] Transactional outbox и полная БД-идемпотентность НЕ добавлены (этап 4).
+- [x] Transactional outbox и полная БД-идемпотентность НЕ добавлены (этап 5).
 - [x] `mvn verify` зелёный (unit; интеграционные — при наличии Docker).
 - [x] Тег `stage-3`.
+
+---
+
+## Этап 4: routing — direct, topic, fanout (пять сервисов, доменная шина событий)
+
+В этапе 2–3 был один exchange (topic) и три consumer'а. В этапе 4 топология
+расширяется до **трёх типов exchange**, добавляются три новых сервиса
+(`inventory-service`, `notification-service`, `audit-service`), новые события
+(`OrderPaid`, `OrderCancelled`, `InventoryReserved`, `InventoryFailed`),
+сценарий отмены заказа и сквозной `correlationId`.
+
+### Что такое routing: routing key и binding key
+
+* **routing key** — строка, которую **producer** присваивает сообщению при
+  публикации: `convertAndSend(exchange, ROUTING_KEY, event)`. Для direct и
+  topic exchange — это «адрес»; для fanout — игнорируется.
+* **binding key** — шаблон, с которым **очередь** подписана на exchange
+  (binding). Брокер решает, попадёт ли сообщение в очередь, сопоставляя
+  routing key сообщения с binding key'ами подписок — правила зависят от типа
+  exchange.
+* Одна очередь может иметь несколько binding (например, `notifications.order-events`
+  подписана на `order.created` И на `order.paid` — это **полиглотовая очередь**:
+  в одной очереди разные типы событий, тип отличаем по заголовку `__TypeId__`).
+
+### Три типа exchange (сравнение)
+
+| Тип | Правило маршрутизации | Пример в проекте |
+|---|---|---|
+| **DIRECT** | routing key должен быть **равен** binding key, побайтно | `orders.direct`: платёжному сервису нужен ТОЛЬКО `order.created`, и ни один другой ключ не «просочится» в его очередь |
+| **TOPIC** | routing key сопоставляется с binding key как **шаблон по `.`**; `*` = ровно одно слово, `#` = ноль или более слов | `orders.exchange`: доменная шина; `order.*`, `inventory.*`, `payment.completed` — разные подписчики выбирают себе «свои» события по паттерну |
+| **FANOUT** | ключ **игнорируется**; сообщение копируется во ВСЕ связанные очереди | `orders.fanout`: аудит получает копию **каждого** события; добавить новое событие в аудит — ноль изменений кода |
+
+Почему платёжный сервис переведён на `orders.direct` (а не на topic, как в
+этапе 2–3): у него ровно один интересующий routing key, и direct — самый
+«честный» способ выразить «только `order.created` и ничего больше».
+
+### Топология (все имена — в `common` → `RabbitConstants`, объявления — в `RabbitTopology`)
+
+Объявления топологии вынесены в **один общий класс**
+`com.example.mq.common.rabbit.RabbitTopology` — каждый сервис импортирует его
+(`@Import(RabbitTopology.class)`), и в каждом контексте `RabbitAdmin`
+декларирует всю топологию. Durable-объявления идентичны → повторная
+декларация из другого контекста не конфликтует (это легальный способ
+«общей схемы»). Следствие: очередь платёжного сервиса существует в брокере,
+даже если платёжный сервис не запущен (сообщения копятся).
+
+```
+Exchanges:
+  orders.exchange (TOPIC)   — доменная шина событий
+  orders.direct (DIRECT)    — платёжный путь: только order.created
+  orders.fanout  (FANOUT)   — копирование ВСЕХ событий в аудит
+  orders.exchange.dlx (TOPIC) — dead-letter (этап 3)
+
+Queue                ← exchange                 binding key
+─────────────────────────────────────────────────────────────────────
+payments.order-created     orders.direct          order.created            (+DLX)
+orders.payment-completed   orders.exchange        payment.completed        (+DLX)
+inventory.order-created    orders.exchange        order.created
+notifications.order-events orders.exchange        order.created, order.paid
+audit.events               orders.fanout          (нет ключа)
+
+retry (этап 3):
+payments.order-created.retry    orders.exchange    order.created.retry     (DLX → orders.direct)
+orders.payment-completed.retry  orders.exchange    payment.completed.retry (DLX → orders.exchange)
+
+DLQ (этап 3):
+orders.dlq                       orders.exchange.dlx  order.created.dlq, payment.completed.dlq
+```
+
+### Схема маршрутизации событий
+
+```
+                       OrderCreated (order.created)
+  order-service ─────►┬──────────────► orders.direct ────────────► payments.order-created ─► payment-service
+                      ├──────────────► orders.exchange ─┬────────► inventory.order-created ─► inventory-service
+                      │                                  ├────────► notifications.order-events ─► notification-service
+                      │                                  └────────► orders.payment-completed* (только payment.completed)
+                      └──────────────► orders.fanout ────────────► audit.events ─► audit-service
+
+                       OrderPaid (order.paid)      — только topic + fanout (payment НЕ получает)
+                       OrderCancelled (order.cancelled) — topic + fanout (функциональных подписчиков нет — аудит)
+                       PaymentCompleted (payment.completed) — topic + fanout
+                       InventoryReserved/InventoryFailed (inventory.*) — topic + fanout
+
+  * orders.payment-completed подписана на orders.exchange с ключом payment.completed:
+    OrderCreated/OrderPaid/OrderCancelled в неё НЕ попадают (topic-фильтрация).
+```
+
+**Главная наблюдаемая разница трёх типов** (проверяется E2E-тестами):
+
+| Событие | payments.order-created (direct) | inventory (topic) | notifications (topic, 2 binding) | audit (fanout) |
+|---|---|---|---|---|
+| `order.created` | ✅ | ✅ | ✅ (ORDER_CREATED) | ✅ |
+| `order.paid` | ❌ (ключ не совпадает с `order.created`) | ❌ (нет binding) | ✅ (ORDER_PAID) | ✅ |
+| `order.cancelled` | ❌ | ❌ | ❌ | ✅ |
+| `payment.completed` | ❌ | ❌ | ❌ | ✅ |
+| `inventory.*` | ❌ | ❌ | ❌ | ✅ |
+| чужой ключ `totally.wrong.key` | ❌ | ❌ (никакой binding не совпал) | ❌ | ❌ (в fanout не опубликован) |
+
+### Новые события (модуль `common`)
+
+| Событие | Routing key | Публикует | Кто потребляет |
+|---|---|---|---|
+| `OrderPaidEvent` | `order.paid` | order-service (CREATED→PAID после PaymentCompleted) | notification (topic), audit (fanout) |
+| `OrderCancelledEvent` | `order.cancelled` | order-service (CREATED→CANCELLED по `POST /api/orders/{id}/cancel`) | audit (fanout); функциональных consumer'ов нет — это легально |
+| `InventoryReservedEvent` | `inventory.reserved` | inventory-service (товар на складе) | audit (fanout) |
+| `InventoryFailedEvent` | `inventory.failed` | inventory-service (нет товара) | audit (fanout) |
+
+Всё ещё **все события — records в `common`** с `eventId` и `correlationId`.
+`OrderCancelled` публикуется **только при реальном переходе** CREATED→CANCELLED:
+повторный cancel — idempotent no-op без события; cancel оплаченного заказа —
+`409 Conflict`. `Order.correlationId` хранится в БД (миграция `V2`), чтобы
+OrderPaid/OrderCancelled могли нести тот же id, что и исходный OrderCreated.
+
+### Новые сервисы
+
+**inventory-service** (порт 8082, PostgreSQL `inventorydb`) — consumer
+`OrderCreated` (topic), producer `InventoryReserved`/`InventoryFailed`.
+Идемпотентен по `orderId` (повтор — no-op). Состояние резерва — в БД.
+«Склад» — симулятор (без внешней интеграции):
+
+```bash
+# режим «всё кончилось»: любой резерв → FAILED + InventoryFailed
+curl -X POST http://localhost:8082/internal/simulator/out-of-stock
+# снять режим
+curl -X DELETE http://localhost:8082/internal/simulator/out-of-stock
+# «кончился» только товар конкретного заказа
+curl -X POST http://localhost:8082/internal/simulator/out-of-stock/<orderId>
+# состояние резерва
+curl http://localhost:8082/reservations/<orderId>
+```
+
+**notification-service** (порт 8083, **БД нет** — журнал в памяти) — полиглотовый
+consumer: ОДНА очередь `notifications.order-events`, ДВЕ подписки на topic
+(`order.created`, `order.paid`). Тип события определяется по заголовку
+`__TypeId__` (ставит `Jackson2JsonMessageConverter`); событие «не моего» типа —
+skip с debug-логом (очередь полиглотовая — это нормальная ситуация).
+
+```bash
+curl http://localhost:8083/notifications   # [{at, kind, orderId, correlationId}, ...]
+```
+
+**audit-service** (порт 8084, PostgreSQL `auditdb`) — consumer **fanout**: в
+`audit.events` попадает КОПИЯ каждого события. Слушатель **типно-агностичен**:
+берёт `eventId`/`correlationId`/`occurredAt` из JSON через `JsonNode`, тип — из
+заголовка `__TypeId__` (fallback — поле `eventId`/имя класса), полное тело
+хранит как-есть. Новое событие в аудит попадает **без изменения кода** —
+достаточно публиковать его в fanout.
+
+```bash
+curl http://localhost:8084/audits   # последние 100 записей, newest first
+```
+
+### Надёжность в новых сервисах (обоснованное упрощение)
+
+`inventory/notification/audit` — **auto-ack + ошибка логируется и глотается**.
+Обоснование: (1) у каждого сервиса своя очередь — сбой одного consumer'а не
+блокирует доставку другим (RabbitMQ доставляет в каждую подписанную очередь
+независимо); (2) аудит и уведомления — «nice-to-have» копии, а не источник
+истины; (3) полная машина (manual ack + retry + DLQ) уже осваивается в
+order/payment в этапе 3. Отказ inventory (no stock) — это **нормальный бизнес-
+ответ** (InventoryFailed), а не сбой доставки.
+
+### Проверка руками (validation-команды)
+
+```bash
+# --- 0. инфраструктура: postgres (4 БД) + rabbitmq, 5 сервисов (порты 8080-8084) ---
+docker compose --profile postgres --profile rabbitmq up -d
+# 5 окон:
+#   mvn -pl order-service spring-boot:run
+#   mvn -pl payment-service spring-boot:run
+#   mvn -pl inventory-service spring-boot:run
+#   mvn -pl notification-service spring-boot:run
+#   mvn -pl audit-service spring-boot:run
+
+# --- 1. happy path: заказ → PAID ---
+curl -s -X POST http://localhost:8080/api/orders -H 'Content-Type: application/json' \
+     -d '{"customerId":"c-1","amount":"10.00"}'
+# дождитесь PAID:
+curl -s http://localhost:8080/api/orders/<orderId>          # status=PAID, correlationId=…
+curl -s http://localhost:8082/reservations/<orderId>        # RESERVED
+curl -s http://localhost:8083/notifications                 # ORDER_CREATED + ORDER_PAID
+# аудит: 4 записи с этим correlationId (OrderCreated, InventoryReserved,
+#        PaymentCompleted, OrderPaid) — в том числе OrderPaid, которого нет в topic-очередях
+curl -s http://localhost:8084/audits | python -m json.tool | grep -A2 correlation
+
+docker exec mq-study-rabbitmq rabbitmqctl list_queues name messages
+#   payments.order-created: 0, inventory.order-created: 0,
+#   notifications.order-events: 0, audit.events: 0, orders.dlq: 0
+
+# --- 2. cancel: CREATED → CANCELLED + OrderCancelled в аудит ---
+curl -s -X POST http://localhost:8080/api/orders          # новый заказ
+# сразу (пока не оплочен):
+curl -s -X POST http://localhost:8080/api/orders/<id>/cancel
+# повторно — idempotent (без нового события в аудит)
+curl -s -X POST http://localhost:8080/api/orders/<id>/cancel
+curl -s http://localhost:8080/api/orders/<id>             # CANCELLED
+# audit: ровно ОДНА запись OrderCancelled на этот correlationId
+
+curl -s -X POST http://localhost:8080/api/orders/<paidId>/cancel   # 409 Conflict (уже PAID)
+
+# --- 3. нет товара: InventoryFailed, ОСТАЛЬНЫЕ сервисы не заблокированы ---
+curl -X POST http://localhost:8082/internal/simulator/out-of-stock
+curl -s -X POST http://localhost:8080/api/orders -H 'Content-Type: application/json' \
+     -d '{"customerId":"c-2","amount":"5.00"}'
+curl -s http://localhost:8082/reservations/<orderId>        # FAILED, reason=OUT_OF_STOCK
+# при этом: платёж прошёл (PAID), уведомление пришло — сбой inventory
+# затронул только его собственную очередь
+curl -X DELETE http://localhost:8082/internal/simulator/out-of-stock
+
+# --- 4. fanout «слеп»: аудит видит события, которых нет ни в одной topic-очереди ---
+# OrderPaid/OrderCancelled/Inventory* не подписаны ни на одну рабочую очередь,
+# кроме audit.events — проверьте, что их записей в аудит больше, чем у других типов.
+
+# --- 5. «чужой» routing key никуда не попадает ---
+# (E2E-тест): publish orders.exchange с ключом totally.wrong.key
+#   → в payments/inventory/notifications: 0 сообщений (никакой binding не совпал),
+#     в audit: 0 записей (в fanout не публиковался)
+```
+
+### Критерии завершения этапа 4
+
+- [x] Три типа exchange в топологии: `orders.direct` (платежи), `orders.exchange` (topic, доменные события), `orders.fanout` (аудит); общий `RabbitTopology` в `common`, `@Import` во всех 5 сервисах.
+- [x] Новый модуль `common`: `OrderPaidEvent`, `OrderCancelledEvent`, `InventoryReservedEvent`, `InventoryFailedEvent`; все события несут `correlationId`.
+- [x] `order-service`: `Order.correlationId` в БД (миграция V2), `OrderPaid` после CREATED→PAID, сценарий `POST /{id}/cancel` (CANCELLED; idempotent; 409 на PAID), `OrderCancelled` только при реальном переходе.
+- [x] `payment-service`: публикует `PaymentCompleted` в topic И в fanout.
+- [x] `inventory-service` (новый модуль, порт 8082, `inventorydb`): consumer OrderCreated, producer InventoryReserved/InventoryFailed, идемпотентность, симулятор out-of-stock, GET /reservations/{id}.
+- [x] `notification-service` (новый модуль, порт 8083, без БД): полиглотовая очередь (order.created + order.paid), тип по `__TypeId__`, GET /notifications.
+- [x] `audit-service` (новый модуль, порт 8084, `auditdb`): fanout, типно-агностичный listener, GET /audits (последние 100).
+- [x] Unit-тесты: новые события (JSON), order (cancel/OrderPaid/conflict), inventory (4), notification (5, включая «чужое» событие и poison), audit (3).
+- [x] E2E `RouteIntegrationTest` (Testcontainers, 5 сервисов в одном JVM, 6 тестов): OrderCreated через direct к платежу; OrderPaid — в notification, но НЕ в payment; fanout доставляет ВСЕ события в аудит; чужой routing key никуда не течёт; сбой inventory не блокирует остальные consumer'ы; OrderCancelled доходит до аудита.
+- [x] README: direct/fanout/topic, routing key vs binding key, схема routing, таблица «событие → очереди», симуляторы, validation-команды.
+- [x] `mvn verify` зелёный (69 unit; 20 интеграционных — при наличии Docker).
+- [x] Тег `stage-4`.

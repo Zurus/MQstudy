@@ -11,6 +11,7 @@ public record OrderResponse(
         String customerId,
         BigDecimal amount,
         OrderStatus status,
+        String correlationId,
         Instant createdAt,
         Instant updatedAt) {
 }

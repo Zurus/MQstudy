@@ -9,13 +9,21 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 /**
- * Producer payment-service: публикует PaymentCompleted (этап 3 — с publisher confirms).
+ * Producer payment-service: публикует PaymentCompleted (этап 3 — publisher
+ * confirms; этап 4 — topic + fanout-копия для audit).
  *
  * <p>Публикация считается успешной только после подтверждения брокера.
  * Без подтверждения бросается {@link EventPublishException}, и сообщение
  * OrderCreated НЕ получит ack (listener переправит его в retry-очередь,
  * а после исчерпания retry — в DLQ). Это защищает от сценария
  * «платёж выполнен, а событие о нём потеряно».
+ *
+ * <p>Маршрутизация (этап 4):
+ * <ul>
+ *   <li>{@code orders.exchange} (topic, key {@code payment.completed})
+ *       → order-service (очередь orders.payment-completed);</li>
+ *   <li>{@code orders.fanout} → audit-service (копия всем).</li>
+ * </ul>
  */
 @Component
 public class PaymentEventPublisher {
@@ -30,10 +38,13 @@ public class PaymentEventPublisher {
 
     public void publishPaymentCompleted(PaymentCompletedEvent event) {
         log.info("Publishing PaymentCompleted (publisher confirms on): eventId={}, paymentId={}, "
-                        + "orderId={}, correlationId={} -> {} [{}]",
+                        + "orderId={}, correlationId={} -> {} + {} [{}]",
                 event.eventId(), event.paymentId(), event.orderId(), event.correlationId(),
-                RabbitConstants.EXCHANGE, RabbitConstants.PAYMENT_COMPLETED_ROUTING_KEY);
+                RabbitConstants.EXCHANGE, RabbitConstants.EXCHANGE_FANOUT,
+                RabbitConstants.PAYMENT_COMPLETED_ROUTING_KEY);
         publisher.publish(RabbitConstants.EXCHANGE, RabbitConstants.PAYMENT_COMPLETED_ROUTING_KEY,
+                "PaymentCompleted " + event.eventId(), event);
+        publisher.publish(RabbitConstants.EXCHANGE_FANOUT, RabbitConstants.PAYMENT_COMPLETED_ROUTING_KEY,
                 "PaymentCompleted " + event.eventId(), event);
         // при отсутствии подтверждения ConfirmingPublisher бросит EventPublishException
     }
