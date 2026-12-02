@@ -41,6 +41,20 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-amqp</artifactId>
         </dependency>
+        <!-- Этап 5: Kafka (путь OrderCreated -> orders.events, PaymentCompleted <- payments.events).
+             spring-kafka = то, что кладёт spring-boot-starter-kafka (автоконфигурация
+             подтягивается вместе с остальными starter'ами Boot). -->
+        <dependency>
+            <groupId>org.springframework.kafka</groupId>
+            <artifactId>spring-kafka</artifactId>
+        </dependency>
+        <!-- Клиентская библиотека Kafka (org.apache.kafka.*): сериализаторы,
+             KafkaConsumer/Admin в тестах. Версия управляется Boot BOM. -->
+        <dependency>
+            <groupId>org.apache.kafka</groupId>
+            <artifactId>kafka-clients</artifactId>
+            <version>${kafka-clients.version}</version>
+        </dependency>
 
         <dependency>
             <groupId>org.flywaydb</groupId>
@@ -80,6 +94,12 @@
         <dependency>
             <groupId>org.testcontainers</groupId>
             <artifactId>rabbitmq</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- Этап 5: Testcontainers Kafka для E2E -->
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>kafka</artifactId>
             <scope>test</scope>
         </dependency>
 

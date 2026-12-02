@@ -8,6 +8,7 @@ import org.springframework.amqp.rabbit.connection.ConnectionFactory;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.amqp.support.converter.Jackson2JsonMessageConverter;
 import org.springframework.amqp.support.converter.MessageConverter;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -24,10 +25,15 @@ import org.springframework.context.annotation.Import;
  * импортится каждым сервисом.
  *
  * Publisher confirms (этап 3) — на уровне AMQP-протокола, см. ConfirmingPublisher.
+ *
+ * <p><b>RabbitMQ-режим</b> (этапы 3-4): весь класс активен при
+ * {@code app.rabbitmq.enabled=true} (дефолт). В Kafka-режиме (профиль "kafka",
+ * этап 5) payment-service не трогает RabbitMQ вообще — AMQP-beans не создаются.
  */
 @Configuration
 @EnableConfigurationProperties(MqProperties.class)
 @Import(RabbitTopology.class)
+@ConditionalOnProperty(prefix = "app.rabbitmq", name = "enabled", havingValue = "true", matchIfMissing = true)
 public class RabbitConfig {
 
     @Bean

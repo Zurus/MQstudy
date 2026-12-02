@@ -2,11 +2,13 @@ package com.example.mq.payment.events;
 
 import com.example.mq.common.MqProperties;
 import com.example.mq.common.OrderCreatedEvent;
+import com.example.mq.common.PaymentCompletedEvent;
 import com.example.mq.common.RabbitConstants;
 import com.example.mq.common.errors.EventPublishException;
 import com.example.mq.common.errors.NonRetryableException;
 import com.example.mq.common.errors.TransientException;
 import com.example.mq.common.publishing.ConfirmingPublisher;
+import com.example.mq.payment.domain.Payment;
 import com.example.mq.payment.service.PaymentService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
@@ -33,11 +35,13 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /**
- * Unit-тесты таблицы ошибок consumer'а (этап 3): OrderCreatedListener.
+ * Unit-тесты таблицы ошибок consumer'а (этап 3, обновлён в этапе 5):
+ * OrderCreatedListener (RabbitMQ-режим).
  *
- *  - успех                    -> basicAck;
+ *  - успех                    -> basicAck (+ публикация PaymentCompleted);
  *  - TransientException, есть попытки -> копия в retry-очередь (x-retry-count++,
  *                                        TTL = backoff), оригинал basicAck;
  *  - TransientException, retry исчерпаны -> basicNack(requeue=false) -> DLQ;
@@ -59,6 +63,9 @@ class OrderCreatedListenerTest {
     private ConfirmingPublisher confirmingPublisher;
 
     @Mock
+    private PaymentEventPublisher paymentEvents;
+
+    @Mock
     private Channel channel;
 
     private ObjectMapper objectMapper;
@@ -70,7 +77,8 @@ class OrderCreatedListenerTest {
     void setUp() {
         objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
         listener = new OrderCreatedListener(
-                paymentService, confirmingPublisher, objectMapper, new MqProperties());
+                paymentService, confirmingPublisher, paymentEvents, objectMapper,
+                new MqProperties());
     }
 
     private Message message(OrderCreatedEvent event, int retryCount) throws Exception {
@@ -90,23 +98,48 @@ class OrderCreatedListenerTest {
                 UUID.randomUUID(), "customer-1", new BigDecimal("100.00"), "corr-1");
     }
 
+    private Payment completedPayment(UUID orderId) {
+        Payment payment = Payment.start(orderId, new BigDecimal("100.00"));
+        payment.complete();
+        return payment;
+    }
+
     @Test
-    void onOrderCreated_success_shouldAck() throws Exception {
+    void onOrderCreated_success_shouldAckAndPublishPaymentCompleted() throws Exception {
         OrderCreatedEvent event = event();
+        Payment completed = completedPayment(event.orderId());
+        when(paymentService.processOrderCreated(event)).thenReturn(completed);
 
         listener.onOrderCreated(message(event, 0), channel);
 
-        verify(paymentService).handleOrderCreated(event);
+        ArgumentCaptor<PaymentCompletedEvent> eventCaptor =
+                ArgumentCaptor.forClass(PaymentCompletedEvent.class);
+        verify(paymentEvents).publishPaymentCompleted(eventCaptor.capture());
+        assertThat(eventCaptor.getValue().orderId()).isEqualTo(event.orderId());
+        assertThat(eventCaptor.getValue().correlationId()).isEqualTo(event.correlationId());
         verify(channel).basicAck(DELIVERY_TAG, false);
         verify(channel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
-        verify(confirmingPublisher, never()).publish(anyString(), anyString(), any(Message.class), anyString());
+    }
+
+    @Test
+    void onOrderCreated_successWithDuplicateSkip_shouldAckWithoutPublish() throws Exception {
+        OrderCreatedEvent event = event();
+        // идемпотентный skip: processOrderCreated вернул null —
+        // PaymentCompleted повторно НЕ публикуем
+        when(paymentService.processOrderCreated(event)).thenReturn(null);
+
+        listener.onOrderCreated(message(event, 1), channel);
+
+        verify(paymentEvents, never()).publishPaymentCompleted(any());
+        verify(channel).basicAck(DELIVERY_TAG, false);
+        verify(channel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
     }
 
     @Test
     void onOrderCreated_transientWithRetriesLeft_shouldPublishRetryCopyAndAck() throws Exception {
         OrderCreatedEvent event = event();
         doThrow(new TransientException("payment gateway unavailable"))
-                .when(paymentService).handleOrderCreated(event);
+                .when(paymentService).processOrderCreated(event);
 
         listener.onOrderCreated(message(event, 0), channel);
 
@@ -133,7 +166,7 @@ class OrderCreatedListenerTest {
     void onOrderCreated_transientSecondAttempt_shouldGrowDelay() throws Exception {
         OrderCreatedEvent event = event();
         doThrow(new TransientException("payment gateway unavailable"))
-                .when(paymentService).handleOrderCreated(event);
+                .when(paymentService).processOrderCreated(event);
 
         // x-retry-count=1 -> следующая попытка №2, TTL = 2s (backoff(1))
         listener.onOrderCreated(message(event, 1), channel);
@@ -155,7 +188,7 @@ class OrderCreatedListenerTest {
     void onOrderCreated_transientRetriesExhausted_shouldGoToDlq() throws Exception {
         OrderCreatedEvent event = event();
         doThrow(new TransientException("payment gateway unavailable"))
-                .when(paymentService).handleOrderCreated(event);
+                .when(paymentService).processOrderCreated(event);
 
         // max-retries = 3: x-retry-count уже 3 -> в DLQ
         listener.onOrderCreated(message(event, 3), channel);
@@ -169,7 +202,7 @@ class OrderCreatedListenerTest {
     void onOrderCreated_nonRetryable_shouldGoToDlqImmediately() throws Exception {
         OrderCreatedEvent event = event();
         doThrow(new NonRetryableException("payment declined by gateway"))
-                .when(paymentService).handleOrderCreated(event);
+                .when(paymentService).processOrderCreated(event);
 
         listener.onOrderCreated(message(event, 0), channel);
 
@@ -182,7 +215,7 @@ class OrderCreatedListenerTest {
     void onOrderCreated_unexpectedError_shouldGoToDlq() throws Exception {
         OrderCreatedEvent event = event();
         doThrow(new IllegalStateException("unexpected bug"))
-                .when(paymentService).handleOrderCreated(event);
+                .when(paymentService).processOrderCreated(event);
 
         listener.onOrderCreated(message(event, 0), channel);
 
@@ -196,7 +229,8 @@ class OrderCreatedListenerTest {
         // платёж COMPLETED записан, но PaymentCompleted не подтверждён брокером —
         // обработку считать завершённой нельзя: retry (повтор будет идемпотентным)
         doThrow(new EventPublishException("PaymentCompleted not confirmed by broker"))
-                .when(paymentService).handleOrderCreated(event);
+                .when(paymentEvents).publishPaymentCompleted(any());
+        when(paymentService.processOrderCreated(event)).thenReturn(completedPayment(event.orderId()));
 
         listener.onOrderCreated(message(event, 0), channel);
 
@@ -215,7 +249,7 @@ class OrderCreatedListenerTest {
         // Spring оборачивает ошибки БД (timeout, lock, потеря соединения) в
         // DataAccessException: для consumer'а это transient -> retry
         doThrow(new CannotAcquireLockException("db lock timeout"))
-                .when(paymentService).handleOrderCreated(event);
+                .when(paymentService).processOrderCreated(event);
 
         listener.onOrderCreated(message(event, 0), channel);
 
@@ -238,7 +272,8 @@ class OrderCreatedListenerTest {
         listener.onOrderCreated(poison, channel);
 
         verify(channel).basicNack(DELIVERY_TAG, false, false);
-        verify(paymentService, never()).handleOrderCreated(any());
+        verify(paymentService, never()).processOrderCreated(any());
+        verify(paymentEvents, never()).publishPaymentCompleted(any());
         verify(confirmingPublisher, never()).publish(anyString(), anyString(), any(Message.class), anyString());
     }
 }

@@ -7,6 +7,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.amqp.core.Message;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
@@ -26,8 +27,10 @@ import java.util.Map;
  * исходный exchange/routing key, счётчик попыток) и ack'ит — дальше человек
  * разбирает причину и вручную републикует (исправленное) событие или
  * признаёт его мусором. Автоматическая обработка DLQ — не цель этапа 3.
+ * В Kafka-режиме (этап 5) аналог — KafkaDeadLetterListener.
  */
 @Component
+@ConditionalOnProperty(prefix = "app.rabbitmq", name = "enabled", havingValue = "true", matchIfMissing = true)
 public class DeadLetterListener {
 
     private static final Logger log = LoggerFactory.getLogger(DeadLetterListener.class);

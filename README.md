@@ -12,10 +12,10 @@ partitions/keys/consumer groups, идемпотентность, saga, набл�
 | 1 | HTTP-фундамент: order-service + payment-service, PostgreSQL, JPA, Flyway | ✅ |
 | 2 | RabbitMQ: producer/consumer, exchange, queue, binding, manual ack | ✅ |
 | 3 | RabbitMQ: надёжность — manual ack, retry с backoff, DLQ, publisher confirms | ✅ |
-| **4** | **RabbitMQ: routing — direct, topic, fanout (платежи — direct, доменные события — topic, аудит — fanout)** | ✅ **текущий** |
-| 5 | Transactional outbox (publisher confirms уже есть с этапа 3), идемпотентность в БД | ⏳ |
-| 6 | Kafka: topics, partitions, keys, consumer groups | ⏳ |
-| 7 | Kafka: дубли, идемпотентность, DLQ | ⏳ |
+| 4 | RabbitMQ: routing — direct, topic, fanout (платежи — direct, доменные события — topic, аудит — fanout) | ✅ |
+| **5** | **Apache Kafka: topics, partitions, key=orderId, consumer groups, manual offsets, DLT (профиль `kafka`, параллельно с RabbitMQ)** | ✅ **текущий** |
+| 6 | Transactional outbox (publisher confirms уже есть с этапа 3), идемпотентность в БД | ⏳ |
+| 7 | Kafka: дубли, идемпотентность, DLQ (production-обработка) | ⏳ |
 | 8 | Saga с компенсациями | ⏳ |
 | 9 | Наблюдаемость: Micrometer, Prometheus, Grafana | ⏳ |
 | 10 | (опц.) финальная полировка | ⏳ |
@@ -25,7 +25,8 @@ partitions/keys/consumer groups, идемпотентность, saga, набл�
 ## Стек
 
 Java 17, Spring Boot 3.3, Maven (multi-module), PostgreSQL 16, **RabbitMQ 3.13
-(management UI)**, Docker Compose, JUnit 5, Testcontainers.
+(management UI)**, **Apache Kafka 3.7 (KRaft, без ZooKeeper)**, Docker Compose,
+JUnit 5, Testcontainers.
 
 ## Архитектура (этап 2 — асинхронная интеграция через RabbitMQ; надёжность — в разделе «Этап 3»; routing — в разделе «Этап 4»)
 
@@ -424,38 +425,45 @@ confirms, retry/DLQ, persistent-сообщения — закрыты этим �
 ```
 mq-study/
 ├── pom.xml                  # parent (Spring Boot 3.3, Testcontainers BOM)
-├── docker-compose.yml       # профили: postgres, rabbitmq (сейчас), kafka, observability
-├── infra/postgres/init.sql  # создаёт paymentdb (orderdb создаётся через POSTGRES_DB)
+├── docker-compose.yml       # профили: postgres, rabbitmq, kafka (apache/kafka KRaft), observability
+├── infra/
+│   ├── postgres/init.sql    # создаёт paymentdb/inventorydb/auditdb (orderdb — через POSTGRES_DB)
+│   └── kafka/kafka-view.sh  # «простой UI» Kafka: topics/partitions/offsets/groups/tail/send
 ├── common/                  # общие контракты и инфраструктура сообщений:
 │   └── src/.../common/
-│       ├── (root)           #   события OrderCreated/PaymentCompleted, RabbitConstants
-│       │                    #   (топология: main/retry/DLQ), MqProperties (retry, confirms),
-│       │                    #   DTO ручных платежей
+│       ├── (root)           #   события (OrderCreated/PaymentCompleted/OrderPaid/OrderCancelled/
+│       │                    #   InventoryReserved/InventoryFailed), RabbitConstants,
+│       │                    #   KafkaConstants (топики/группы/DLT-заголовки),
+│       │                    #   MqProperties (retry, confirms), DTO ручных платежей
 │       ├── errors/          #   иерархия ошибок: TransientException,
 │       │                    #   NonRetryableException (+ PoisonMessageException),
 │       │                    #   EventPublishException
-│       └── publishing/      #   ConfirmingPublisher (publisher confirms, сырой AMQP)
+│       ├── publishing/      #   ConfirmingPublisher (publisher confirms, сырой AMQP)
+│       └── rabbit/          #   RabbitTopology — общие объявления топологии (этап 4)
 ├── order-service/           # :8080 — заказы
 │   └── src/.../order/
 │       ├── api/             # controller, DTO, ProblemDetail, GlobalExceptionHandler
-│       │                    #   (EventPublishException → 500)
 │       ├── domain/          # Order, OrderStatus
 │       ├── persistence/     # JPA repository
-│       ├── events/          # RabbitConfig (топология main/retry/DLQ),
-│       │                    #   OrderEventPublisher (publisher confirms),
-│       │                    #   PaymentCompletedListener (manual ack + retry/DLQ),
-│       │                    #   DeadLetterListener (DLQ: логирование)
-│       └── service/         # OrderService (createOrder + handlePaymentCompleted)
-└── payment-service/         # :8081 — платежи
-    └── src/.../payment/
-        ├── api/             # controller ручных платежей, simulator-хуки, ProblemDetail
-        ├── domain/          # Payment
-        ├── persistence/     # JPA repository
-        ├── events/          # RabbitConfig (топология main/retry/DLQ),
-        │                    #   OrderCreatedListener (manual ack + retry/DLQ),
-        │                    #   PaymentEventPublisher (publisher confirms)
-        ├── service/         # PaymentService (handleOrderCreated + ручные платежи)
-        └── simulator/       # симуляция сбоев шлюза (fail-all / decline-all)
+│       ├── events/          # Rabbit: RabbitConfig, RabbitOrderEventPublisher, PaymentCompletedListener,
+│       │                    #   DeadLetterListener (manual ack + retry/DLQ);
+│       │                    #   Kafka (этап 5): KafkaConfig (KafkaAdmin + NewTopic-бёны),
+│       │                    #   KafkaOrderEventPublisher, KafkaPaymentCompletedListener,
+│       │                    #   KafkaDeadLetterListener (manual offsets + DLT)
+│       └── service/         # OrderService (createOrder + handlePaymentCompleted + cancel)
+├── payment-service/         # :8081 — платежи
+│   └── src/.../payment/
+│       ├── api/             # controller ручных платежей, simulator-хуки, ProblemDetail
+│       ├── domain/          # Payment
+│       ├── persistence/     # JPA repository
+│       ├── events/          # Rabbit: RabbitConfig, OrderCreatedListener, PaymentEventPublisher;
+│       │                    #   Kafka (этап 5): KafkaConfig, KafkaOrderCreatedListener,
+│       │                    #   KafkaPaymentEventPublisher, KafkaDeadLetterListener
+│       ├── service/         # PaymentService (processOrderCreated + ручные платежи)
+│       └── simulator/       # симуляция сбоев шлюза (fail-all / decline-all)
+├── inventory-service/       # :8082 — резерв товаров (RabbitMQ topic, этап 4)
+├── notification-service/    # :8083 — уведомления (RabbitMQ topic, полиглотовая очередь, этап 4)
+└── audit-service/           # :8084 — аудит (RabbitMQ fanout, этап 4)
 ```
 
 ## Запуск
@@ -554,6 +562,36 @@ docker exec mq-study-rabbitmq rabbitmqctl list_exchanges name type
 docker exec mq-study-rabbitmq rabbitmqctl list_bindings
 ```
 
+### 5. Запустить Kafka-версию (этап 5)
+
+Кafka — **параллельный** путь тех же событий `OrderCreated`/`PaymentCompleted`
+для order-service и payment-service. RabbitMQ остаётся дефолтом; Kafka
+включается Spring-профилем `kafka` (переключает `app.rabbitmq.enabled=false`,
+`app.kafka.enabled=true`). Теория и команды — в разделе «Этап 5».
+
+```bash
+# брокер (KRaft, один контейнер, порт 9092):
+docker compose --profile kafka up -d
+
+# два терминала — ТОЛЬКО order и payment (в Kafka-режиме):
+mvn -pl order-service spring-boot:run -Dspring-boot.run.profiles=kafka
+mvn -pl payment-service spring-boot:run -Dspring-boot.run.profiles=kafka
+
+# happy path — как в RabbitMQ-режиме:
+curl -s -X POST http://localhost:8080/api/orders -H 'Content-Type: application/json' \
+     -d '{"customerId":"c-1","amount":"10.00"}'
+curl -s http://localhost:8080/api/orders/<orderId>   # 1–2 с → PAID
+
+# инспекция Kafka (простой «UI» — infra/kafka/kafka-view.sh):
+./infra/kafka/kafka-view.sh topics                        # orders.events, payments.events, *.dlt
+./infra/kafka/kafka-view.sh partitions orders.events      # партиции и лидеры
+./infra/kafka/kafka-view.sh offsets orders.events         # begin/end offset
+./infra/kafka/kafka-view.sh groups                        # consumer'ы: payments-group, orders-group
+./infra/kafka/kafka-view.sh group payments-group          # кто какую партицию читает, lag
+./infra/kafka/kafka-view.sh tail orders.events 50         # последние сообщения (key + JSON)
+./infra/kafka/kafka-view.sh send orders.events <orderId> '{...}'   # послать сообщение вручную
+```
+
 ## Тесты
 
 ```bash
@@ -564,17 +602,43 @@ mvn -pl payment-service verify   # только payment-service
 ```
 
 Интеграционные тесты поднимают **PostgreSQL и RabbitMQ через Testcontainers**
-(`postgres:16-alpine`, `rabbitmq:3.13-management-alpine`) и используют реальные
+(`postgres:16-alpine`, `rabbitmq:3.13-management-alpine`), с этапа 5 — также
+**Apache Kafka** (`apache/kafka:3.7.0`, KRaft) и используют реальные
 Flyway-миграции. E2E-тест order-service поднимает **настоящий** payment-service
 в той же JVM (случайный порт, вторая БД, тот же брокер) и гоняет полный
 событийный путь. Для проверки сообщений «в воздухе» E2E-тест объявляет
 «шпионскую» очередь `it.spy-events` (binding на оба routing key) и читает из
-неё копии событий.
+неё копии событий. Kafka-E2E (`KafkaIntegrationTest`) — тот же приём, но на
+Testcontainers Kafka: полный платёжный путь, распределение по партициям,
+consumer groups, manual offsets и DLT.
 
 Если Docker-демон недоступен, интеграционные тесты **пропускаются** (disabled),
 unit-тесты исполняются — сборка не падает.
 
-### Список тестов (этап 3)
+### Список тестов (актуальный, этап 5)
+
+Всего: **97 тестов** (74 unit + 23 интеграционных на Testcontainers).
+
+| Модуль | Unit | Интеграционные (Docker) |
+|---|---|---|
+| `common` | 14 (`EventJsonTest` 5, `MqPropertiesTest` 4, `ConfirmingPublisherTest` 5) | — |
+| `payment-service` | 21 (`PaymentServiceTest` 11 — `processOrderCreated` + идемпотентность; `OrderCreatedListenerTest` 10 — таблица ошибок RabbitMQ-consumer'а) | 4 (`PaymentApiIntegrationTest`) |
+| `inventory-service` | 4 (`InventoryServiceTest`) | — |
+| `notification-service` | 5 (`OrderEventListenerTest`) | — |
+| `audit-service` | 3 (`AuditListenerTest`) | — |
+| `order-service` | 23 (`OrderServiceTest` 14, `PaymentCompletedListenerTest` 9) | 23 (`KafkaIntegrationTest` 7, `OrderApiIntegrationTest` 6, `RouteIntegrationTest` 6, `ReliabilityIntegrationTest` 2, `OrderApiWithoutConsumerIntegrationTest` 1, `PublisherFailureIntegrationTest` 1) |
+
+Ключевые интеграционные классы (детали — в разделах «Этап 3», «Этап 4», «Этап 5»):
+
+| Тест | Что проверяет |
+|---|---|
+| `OrderApiIntegrationTest` (6) | **E2E через RabbitMQ**: 201 `CREATED` → `PAID`; платёж `COMPLETED` в paymentdb; JSON событий (шпион-очередь) + один `correlationId`; retry E2E; 400/404/список |
+| `ReliabilityIntegrationTest` (2) | **retry/DLQ на реальном RabbitMQ**: transient → 4 доставки → DLQ с `x-retry-count=3`+`x-death`; non-retryable → сразу DLQ |
+| `PublisherFailureIntegrationTest` (1) | publisher confirms: broker down → `POST /api/orders` 500, заказ в БД — потеря не молчаливая |
+| `RouteIntegrationTest` (6) | **routing (этап 4)**: direct/topic/fanout, «чужой» ключ не течёт, сбой inventory не блокирует других consumer'ов |
+| `KafkaIntegrationTest` (7) | **Kafka (этап 5)**: полный путь OrderCreated→PaymentCompleted→PAID; один `orderId` → одна партиция; разные `orderId` → распределение; два consumer'а в группе делят партиции; перезапуск consumer'а с закоммиченного offset; transient → retry → DLT; non-retryable → сразу DLT |
+
+### Список тестов (этап 3, история)
 
 Модуль `common` (без Docker):
 
@@ -864,3 +928,271 @@ curl -X DELETE http://localhost:8082/internal/simulator/out-of-stock
 - [x] README: direct/fanout/topic, routing key vs binding key, схема routing, таблица «событие → очереди», симуляторы, validation-команды.
 - [x] `mvn verify` зелёный (69 unit; 20 интеграционных — при наличии Docker).
 - [x] Тег `stage-4`.
+
+---
+
+## Этап 5: Apache Kafka — topics, partitions, key, consumer groups, manual offsets, DLT
+
+В этапах 2–4 весь платёжный путь шёл через **RabbitMQ** (dispatch: брокер
+«разносит» сообщение consumer'ам, после ack сообщение удаляется). В этапе 5
+тот же путь `OrderCreated → PaymentCompleted → PAID` дублируется на
+**Apache Kafka** — модель, где сообщения **не удаляются «прочитанными»**:
+топик — **append-only лог**, а у consumer'а есть своя позиция в нём (offset).
+
+RabbitMQ и Kafka **сосуществуют**: по умолчанию работает RabbitMQ (этапы 3–4),
+Kafka включается Spring-профилем `kafka`. Один и тот же сервис
+(order-service / payment-service) умеет работать в обоих режимах —
+переключается бёнами через `@ConditionalOnProperty`:
+
+| Свойство | RabbitMQ-режим (дефолт) | Kafka-режим (профиль `kafka`) |
+|---|---|---|
+| `app.rabbitmq.enabled` | `true` | `false` |
+| `app.kafka.enabled` | `false` | `true` |
+
+В RabbitMQ-режиме бёны Kafka нет (и наоборот) — режимы взаимоисключающи
+и не могут «случайно включиться оба».
+
+### Брокер: `apache/kafka` (KRaft, без ZooKeeper)
+
+В `docker-compose.yml` — профиль `kafka`: официальный образ
+`apache/kafka:3.7.0` в режиме **KRaft** (контроллер и брокер — один узел,
+ZooKeeper не нужен), порт **9092**, данные в именованном волюме `kafka_data`.
+Локальное обучение: `auto.create.topics.enable=true`, 3 партиции по
+умолчанию, репликация 1 (один узел). Поднимается отдельно:
+
+```bash
+docker compose --profile kafka up -d      # порт 9092
+```
+
+### Топология Kafka (топики, партиции, ключ)
+
+| Топик | Партиции | Ключ | Контент (JSON) | Кто пишет | Кто читает (consumer group) |
+|---|---|---|---|---|---|
+| `orders.events` | 3 | `orderId` | `OrderCreated`, `OrderPaid`, `OrderCancelled` | order-service | payment-service — `payments-group` |
+| `payments.events` | 3 | `orderId` | `PaymentCompleted` | payment-service | order-service — `orders-group` |
+| `orders.events.dlt` | 1 | `orderId` | мёртвые OrderCreated + заголовки причины | payment-service | `payments-dlt-group` (логирование) |
+| `payments.events.dlt` | 1 | `orderId` | мёртвые PaymentCompleted + заголовки причины | order-service | `orders-dlt-group` (логирование) |
+
+Все имена — в `common` → `KafkaConstants` (аналог `RabbitConstants`).
+**Топики создаёт `KafkaAdmin` order-service** — он single source of truth
+для Kafka-топологии (аналог `RabbitTopology` из этапа 4): в `KafkaConfig`
+объявлены `NewTopic`-бёны, `KafkaAdmin` подхватывает их из контекста и
+создаёт/модифицирует при старте. `payment-service` KafkaAdmin **не включает**
+(`KafkaAdminAutoConfiguration` исключена) — он только читает и пишет в
+существующие топики.
+
+#### Topic — это НЕ очередь (главное отличие от RabbitMQ)
+
+В RabbitMQ очередь — «почтовый ящик»: сообщение доставлено → ack → удалено.
+В Kafka **топик — лог** из N **партиций**:
+
+```
+topic orders.events (3 партиции):
+partition 0: [off0][off1][off2][off3]...   ← записи только в конец (append-only)
+partition 1: [off0][off1]...
+partition 2: [off0][off1][off2]...
+```
+
+* сообщение **не удаляется** после прочтения — у каждой партиции просто
+  растёт «хвостовой» offset;
+* порядок **внутри партиции** строгий (как в очереди); между партициями
+  не гарантируется;
+* партиция — единица параллелизма: одна партиция читается **одним**
+  consumer'ом из группы.
+
+**Почему key = `orderId`**: Kafka шлёт запись в партицию
+`hash(key) % N_partitions` (murmur2). Все события **одного заказа**
+(`OrderCreated`, `OrderPaid`, `OrderCancelled` — один `orderId`) попадают в
+**одну** партицию → внутри неё строго в порядке публикации → consumer видит
+события заказа в правильном порядке (создан → оплачен → отменён). События
+**разных** заказов распределяются по партициям → параллельная обработка.
+Это «порядок на уровне бизнес-объекта» при параллелизме на уровне
+темы в целом. (Проверяется E2E: 5 записей с одним ключом → одна партиция;
+32 ключа → ≥2 партиции.)
+
+**Key + value**: JSON-сообщение — это **value**; `orderId` — **key** записи
+(`KafkaTemplate.send(new ProducerRecord<>(topic, orderId, json))`).
+Сериализация — `StringSerializer`/`StringDeserializer` (как и в RabbitMQ —
+JSON-строки, а не бинарные объекты).
+
+### Consumer group: сколько процессов читает один топик
+
+* **consumer group** — набор consumer'ов, читающих один и тот же топик:
+  брокер делит партиции между ними (scale-out). `payments-group` читает
+  `orders.events`, `orders-group` — `payments.events`.
+* Внутри группы **каждая партиция — ровно у одного** consumer'а
+  (E2E: два consumer'а в группе делят 3 партиции: пересечения нет,
+  вместе — все три). Запись доставляется **одному** участнику группы —
+  как очередь RabbitMQ («competing consumers»).
+* **Две разные группы** читают один топик **каждая целиком** — как
+  две подписки RabbitMQ (копия каждой группе, но на уровне групп, а не
+  exchange).
+* Позиция consumer'а — **committed offset** на партицию. Коммиты хранятся
+  во внутреннем топике `__consumer_offsets` (реплицируется, переживает
+  перезапуски). **После перезапуска** consumer в той же группе продолжает
+  с **закоммиченного** offset — и не сначала, и не с дублем
+  (E2E: прочитано 1-е, коммит, «перезапуск» → прочитано 2-е).
+* Если committed offset **нет** (новая группа) — действует
+  `auto.offset.reset`: в проекте `earliest` (читать с самого начала лога)
+  — для учебного сценария «видим всё с начала».
+
+### Semantics доставки: at-most-once / at-least-once / exactly-once
+
+| Semantics | Когда | Как |
+|---|---|---|
+| **at-most-once** | коммит offset ДО обработки | сообщение может быть потеряно: offset сдвинули, а обработку не довели |
+| **at-least-once** (проект) | коммит offset ПОСЛЕ обработки | сообщение может прийти **двойно**: обработали, упали до коммита → redelivery |
+| **exactly-once** | Kafka-транзакции (в проекте НЕ используем) | брокер гарантирует «ровно один раз» — дорого и избыточно для обучения |
+
+Мы выбираем **at-least-once**: offset коммитится только после успешной
+обработки (`Acknowledgment.acknowledge()`), а дубли гасятся **идемпотентностью
+на стороне consumer'а** (этап 3: платёж по `orderId` — уникальный, повтор
+`OrderCreated` при `COMPLETED`/`FAILED` — no-op). Это и есть
+«практический exactly-once» для бизнес-логики.
+
+### Manual offset и обработка ошибок (аналог этапа 3, но «по-кафовски»)
+
+RabbitMQ: ack/nack + retry-очереди + TTL. Kafka: **offset** + **DLT-топики**
+(«retry-очередей с TTL» в этой модели нет). Consumer
+(`KafkaOrderCreatedListener` / `KafkaPaymentCompletedListener`):
+
+```
+poll() → записи →
+  обработка (в БД, идемпотентно):
+    успех                          → (опубликовать результат, если нужен) →
+                                       ack() [commit offset]
+    Transient / Data / Publish-fail → retry в памяти (exponential backoff,
+                                       MqProperties: 1s, 2s, 4s) — НЕ
+                                       пересылаем в брокер, а повторяем
+                                       ЭТУ ЖЕ запись
+      retry исчерпаны              → publish в DLT (orders.events.dlt) → ack()
+    NonRetryable / poison / unexpected → сразу publish в DLT → ack()
+    DLT-publish не подтверждён     → НЕ ack (offset не двигается) →
+                                       брокер redeliverит оригинал позже
+```
+
+* **offset коммитится только после обработки** (`Acknowledgment.acknowledge()`)
+  — как `basicAck` в RabbitMQ. До ack'а запись не потеряна: если сервис упадёт,
+  offset не сдвинется, и при перезапуске запись придёт снова (at-least-once).
+* **DLT (dead-letter topic)** — аналог DLQ, но это **топик-лог**, а не очередь:
+  мёртвое сообщение остаётся в логе (можно перечитывать и анализировать),
+  а не «сидит в ящике». Записывается с **тем же key** (`orderId`) и
+  заголовками `x-dl-source-topic` / `x-dl-reason`. Отдельная consumer-группа
+  (`*-dlt-group`) просто логирует мёртвые записи.
+* **Почему DLT, а не retry-очереди с TTL**: в Kafka «повтор» — это не
+  «переслать в другую очередь с задержкой», а «повторить ЭТУ же запись
+  локально». Ограниченное число повторений (3) с backoff из `MqProperties`
+  (1s/2s/4s) выполняется в памяти listener'а. После исчерпания — DLT.
+* **Иерархия ошибок** — та же из `common` (`TransientException`,
+  `NonRetryableException`, `PoisonMessageException`, `EventPublishException`).
+* **Producer-подтверждения**: `acks=all` + синхронный `.get()` на future
+  (таймаут из `MqProperties.confirm-timeout`) — аналог publisher confirms
+  из этапа 3: публикация считается успешной только после подтверждения
+  брокера, иначе `EventPublishException`.
+
+**Ограничение (осознанное)**: retry в памяти **блокирует партицию** на время
+backoff (записи этой партиции ждут). Для обучения приемлемо; в production —
+`@RetryableTopic` / внешние retry-топики (этап 7).
+
+### RabbitMQ vs Kafka в этом проекте (сравнение моделей)
+
+| Аспект | RabbitMQ (этапы 3–4) | Kafka (этап 5) |
+|---|---|---|
+| Модель | брокер **разносит** сообщения (work queue / pub-sub) | **лог** событий; consumer'ы сами тянут |
+| Жизненный цикл | сообщение в очереди до ack, затем **удаляется** | **persist-лог**; offset — позиция в нём |
+| Масштабирование чтения | очередь → N consumer'ов (competing) | партиция → один consumer; N партиций → N consumer'ов |
+| Повтор доставки | retry-очереди + TTL + redelivery | повтор ЭТОЙ записи локально (или DLT) |
+| Мёртвые | DLQ (очередь) | **DLT** (топик-лог) |
+| Порядок | в пределах очереди | в пределах партиции (key) |
+| Пере-чтение истории | нет (удалено) | **да** (offset-лог) |
+
+Оба транспорта в проекте несут **одни и те же события** (`OrderCreated`,
+`PaymentCompleted`) и **одну бизнес-логику** (`OrderService`/`PaymentService`
+идемпотентны). RabbitMQ остаётся дефолтом (этапы 3–4, routing, 5 сервисов);
+Kafka — платёжный дубль для освоения лог-модели.
+
+### Запуск Kafka-режима
+
+```bash
+# 1) инфраструктура: postgres + kafka
+docker compose --profile postgres --profile kafka up -d
+
+# 2) ТОЛЬКО order-service и payment-service — в Kafka-профиле
+#    (inventory/notification/audit остаются на RabbitMQ — это OK:
+#     Kafka-режим затрагивает только платёжный дубль)
+mvn -pl order-service spring-boot:run -Dspring-boot.run.profiles=kafka
+mvn -pl payment-service spring-boot:run -Dspring-boot.run.profiles=kafka
+
+# 3) happy path — как в RabbitMQ-режиме
+curl -s -X POST http://localhost:8080/api/orders -H 'Content-Type: application/json' \
+     -d '{"customerId":"c-1","amount":"10.00"}'
+curl -s http://localhost:8080/api/orders/<orderId>    # 1–2 с → PAID
+
+# 4) DLT-сценарии (симуляторы payment-service — те же, что в этапе 3)
+curl -X POST  http://localhost:8081/internal/simulator/fail-all      # transient
+curl -X POST  http://localhost:8081/internal/simulator/decline-all   # non-retryable
+#   ...после каждого: ./infra/kafka/kafka-view.sh tail orders.events.dlt 5
+curl -X DELETE http://localhost:8081/internal/simulator/fail-all
+curl -X DELETE http://localhost:8081/internal/simulator/decline-all
+```
+
+### Инспекция Kafka (`infra/kafka/kafka-view.sh`)
+
+Обёртка над официальными CLI (выполняются внутри контейнера
+`mq-study-kafka`):
+
+| Команда | Что показывает |
+|---|---|
+| `topics` | список топиков |
+| `partitions [topic]` | партиции и лидеры |
+| `offsets [topic]` | begin/end offset по партициям |
+| `groups` | consumer-группы и lag |
+| `group <group-id>` | кто какую партицию читает, committed offset |
+| `tail <topic> [n]` | последние `n` сообщений (key + JSON) |
+| `send <topic> <key> <json>` | вручную опубликовать запись |
+
+### Тесты этапа 5
+
+`KafkaIntegrationTest` (7 тестов; Testcontainers: PostgreSQL +
+`apache/kafka:3.7.0`; order-service + payment-service в одной JVM, Kafka-режим):
+
+| Тест | Что проверяет |
+|---|---|
+| `fullPath_orderCreatedPaymentPaymentCompleted_orderPaid` | полный путь: 201 `CREATED` → платёж `COMPLETED` в paymentdb → заказ `PAID`; оба топика не пусты |
+| `sameOrderId_alwaysLandsInTheSamePartition` | 5 записей с одним `orderId` → **одна** партиция (порядок одного заказа) |
+| `differentOrderIds_areSpreadAcrossPartitions` | 32 разных `orderId` → **≥2** партиции (параллелизм) |
+| `twoConsumersInOneGroup_receiveDifferentPartitions` | 2 consumer'а в группе делят партиции: пересечения нет, вместе — все |
+| `consumerRestart_continuesFromCommittedOffset` | прочитано 1-е + коммит → «перезапуск» → прочитано 2-е (не дубль, не пропуск) |
+| `transientError_retriesThenGoesToDlt` | шлюз down → retry в памяти → DLT (`x-dl-reason=transient-…`), платёж `PENDING`, заказ `CREATED` |
+| `nonRetryableError_goesToDltImmediately` | шлюз отклоняет → сразу DLT (`x-dl-reason=non-retryable`), платёж `FAILED`, заказ `CREATED` |
+
+Без Docker-демона — **пропускаются** (как все интеграционные); unit-тесты
+исполняются — сборка не падает.
+
+### Ограничения этапа 5 (осознанно НЕ сделано — будет позже)
+
+* **Retry в памяти блокирует партицию** на время backoff. Production —
+  `@RetryableTopic` / внешние retry-топики + DLT (этап 7).
+* **`inventory/notification/audit`** остались на RabbitMQ: Kafka-режим
+  затрагивает только платёжный дубль (order + payment). Полная миграция
+  всех сервисов на Kafka — вне этапа.
+* **Kafka-транзакций / `@RetryableTopic` нет**: at-least-once +
+  идемпотентность (этап 3) достаточно для обучения.
+* **Один узел, репликация 1** — без отказоустойчивости (KRaft + репликации —
+  тема прод-операции, не обучения).
+* **Transactional outbox** НЕ добавлен (этап 6).
+
+### Критерии завершения этапа 5
+
+- [x] Kafka в `docker-compose.yml`: профиль `kafka`, официальный `apache/kafka:3.7.0` (KRaft, без ZooKeeper), порт 9092, volume `kafka_data`, healthcheck.
+- [x] `infra/kafka/kafka-view.sh` — «простой UI»: topics/partitions/offsets/groups/group/tail/send.
+- [x] `KafkaConstants` в `common`: 4 топика (`orders.events`, `payments.events`, `orders.events.dlt`, `payments.events.dlt`), consumer-группы, DLT-заголовки.
+- [x] order-service: `KafkaAdmin` создаёт топики (single source of truth); `KafkaOrderEventPublisher` (OrderCreated/OrderPaid/OrderCancelled, key=orderId); `KafkaPaymentCompletedListener` (manual offset, retry/DLT); `KafkaDeadLetterListener`.
+- [x] payment-service: `KafkaOrderCreatedListener` (manual offset, retry/DLT); `KafkaPaymentEventPublisher` (PaymentCompleted, key=orderId); `KafkaDeadLetterListener`; KafkaAdmin **отключён** (не создаёт топики).
+- [x] **Коэкзистенция**: RabbitMQ — дефолт, Kafka — через профиль `kafka`; бёны транспорта `@ConditionalOnProperty` (`app.rabbitmq.enabled` / `app.kafka.enabled`), режимы взаимоисключающи.
+- [x] **Manual offset** (`AckMode.MANUAL`, `auto.offset.reset=earliest`), **consumer groups**, **key=orderId → партиция**, **DLT** с заголовками причины.
+- [x] **at-least-once** + идемпотентность (этап 3) = «практический exactly-once».
+- [x] E2E `KafkaIntegrationTest` (Testcontainers Kafka, 7 тестов): полный путь; партиции по key; consumer groups; перезапуск с committed offset; transient→retry→DLT; non-retryable→DLT.
+- [x] README: topic vs очередь, key/partition/offset/consumer group, semantics доставки, manual offset + DLT, сравнение RabbitMQ/Kafka, команды.
+- [x] `mvn verify` зелёный (74 unit; 23 интеграционных — при наличии Docker).
+- [x] Тег `stage-5`.

@@ -51,27 +51,41 @@ services:
       retries: 10
 
   # --- Этап 5: Apache Kafka (KRaft, без ZooKeeper) ----------------------
-  # kafka:
-  #   image: confluentinc/cp-kafka:7.6.1
-  #   container_name: mq-study-kafka
-  #   profiles: [kafka]
-  #   ports:
-  #     - "9092:9092"
-  #   environment:
-  #     KAFKA_NODE_ID: 1
-  #     KAFKA_PROCESS_ROLES: broker,controller
-  #     KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
-  #     KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
-  #     KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
-  #     KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
-  #     KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
-  #     KAFKA_LOG_DIRS: /var/lib/kafka/data
-  #     CLUSTER_ID: mqstudycluster01
-  #   healthcheck:
-  #     test: ["CMD-SHELL", "kafka-topics.sh --bootstrap-server localhost:9092 --list"]
-  #     interval: 10s
-  #     timeout: 10s
-  #     retries: 10
+  # Официальный JVM-based образ Apache Kafka: single-node KRaft.
+  #   docker compose --profile kafka up -d
+  #   просматривать: infra/kafka/kafka-view.sh (или команды в README «Этап 5»)
+  kafka:
+    image: apache/kafka:3.7.0
+    container_name: mq-study-kafka
+    profiles: [kafka]
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      # PLAINTEXT — внешний listener (localhost:9092), CONTROLLER — только KRaft
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      # advertised — адрес, по которому клиенты (на хосте) реально подключатся
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      # single-node: репликация 1
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      # авто-создание топиков (для обучения) с 3 партициями по умолчанию
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: 3
+      # быстрое ребалансирование при запуске consumer-групп
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
 
   # --- Этап 8: Observability --------------------------------------------
   # prometheus:
@@ -96,3 +110,4 @@ services:
 volumes:
   pgdata:
   rabbitmq_data:
+  kafka_data:

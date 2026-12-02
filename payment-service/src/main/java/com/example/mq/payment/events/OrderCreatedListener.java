@@ -2,11 +2,13 @@ package com.example.mq.payment.events;
 
 import com.example.mq.common.MqProperties;
 import com.example.mq.common.OrderCreatedEvent;
+import com.example.mq.common.PaymentCompletedEvent;
 import com.example.mq.common.RabbitConstants;
 import com.example.mq.common.errors.EventPublishException;
 import com.example.mq.common.errors.NonRetryableException;
 import com.example.mq.common.errors.TransientException;
 import com.example.mq.common.publishing.ConfirmingPublisher;
+import com.example.mq.payment.domain.Payment;
 import com.example.mq.payment.service.PaymentService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rabbitmq.client.Channel;
@@ -15,6 +17,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.amqp.core.Message;
 import org.springframework.amqp.core.MessageBuilder;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Component;
 
@@ -22,6 +25,11 @@ import java.io.IOException;
 
 /**
  * Consumer payment-service: слушает OrderCreated (этап 3: ack + retry + DLQ).
+ *
+ * <p><b>RabbitMQ-режим</b> (этапы 3-4): активен при {@code app.rabbitmq.enabled=true}
+ * (дефолт). При {@code app.rabbitmq.enabled=false} (профиль "kafka", этап 5)
+ * этот слушатель не создаётся, платёжный поток идёт через Kafka
+ * (KafkaOrderCreatedListener).
  *
  * <p>Manual acknowledgement: {@code basicAck} — ТОЛЬКО после успешной обработки
  * (платёж записан в БД, PaymentCompleted опубликован И подтверждён брокером).
@@ -46,21 +54,25 @@ import java.io.IOException;
  * чтобы «битое» сообщение ловилось здесь и уходило в DLQ с понятным логом.
  */
 @Component
+@ConditionalOnProperty(prefix = "app.rabbitmq", name = "enabled", havingValue = "true", matchIfMissing = true)
 public class OrderCreatedListener {
 
     private static final Logger log = LoggerFactory.getLogger(OrderCreatedListener.class);
 
     private final PaymentService paymentService;
     private final ConfirmingPublisher confirmingPublisher;
+    private final PaymentEventPublisher paymentEvents;
     private final ObjectMapper objectMapper;
     private final MqProperties properties;
 
     public OrderCreatedListener(PaymentService paymentService,
                                 ConfirmingPublisher confirmingPublisher,
+                                PaymentEventPublisher paymentEvents,
                                 ObjectMapper objectMapper,
                                 MqProperties properties) {
         this.paymentService = paymentService;
         this.confirmingPublisher = confirmingPublisher;
+        this.paymentEvents = paymentEvents;
         this.objectMapper = objectMapper;
         this.properties = properties;
     }
@@ -87,7 +99,13 @@ public class OrderCreatedListener {
                 attempt, event.eventId(), event.orderId(), event.correlationId());
 
         try {
-            paymentService.handleOrderCreated(event);
+            // этап 5: обработка и публикация разделены — listener решает транспорт
+            Payment completed = paymentService.processOrderCreated(event);
+            if (completed != null) {
+                paymentEvents.publishPaymentCompleted(PaymentCompletedEvent.forPayment(
+                        completed.getId(), completed.getOrderId(), completed.getAmount(),
+                        event.correlationId()));
+            }
             log.info("Processed OrderCreated (basicAck): eventId={}, orderId={}, correlationId={}",
                     event.eventId(), event.orderId(), event.correlationId());
             channel.basicAck(deliveryTag, false);

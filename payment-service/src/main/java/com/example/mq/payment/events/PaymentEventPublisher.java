@@ -6,6 +6,7 @@ import com.example.mq.common.errors.EventPublishException;
 import com.example.mq.common.publishing.ConfirmingPublisher;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
 /**
@@ -24,8 +25,12 @@ import org.springframework.stereotype.Component;
  *       → order-service (очередь orders.payment-completed);</li>
  *   <li>{@code orders.fanout} → audit-service (копия всем).</li>
  * </ul>
+ *
+ * <p>Только RabbitMQ-транспорт (app.rabbitmq.enabled=true, по умолчанию).
+ * В Kafka-режиме бён не создаётся — публикует KafkaPaymentEventPublisher.
  */
 @Component
+@ConditionalOnProperty(prefix = "app.rabbitmq", name = "enabled", havingValue = "true", matchIfMissing = true)
 public class PaymentEventPublisher {
 
     private static final Logger log = LoggerFactory.getLogger(PaymentEventPublisher.class);

@@ -26,6 +26,9 @@ spring:
 #   (publisher confirms работают на уровне AMQP-протокола в ConfirmingPublisher —
 #    см. app.mq.confirm-timeout ниже; свойство spring.rabbitmq.publisher-confirm-type
 #    не используется)
+  kafka:
+    # Этап 5: используется только в Kafka-режиме (профиль "kafka")
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
   mvc:
     problemdetails:
       enabled: true
@@ -46,4 +49,26 @@ app:
     retry:
       max-retries: 3      # сколько раз перепослать после первой неудачи
       backoff-base: 1s    # задержка = base * 2^attempt -> 1s, 2s, 4s
-    confirm-timeout: 5s   # ожидание publisher confirm брокера
+    confirm-timeout: 5s   # ожидание подтверждения публикации (RabbitMQ confirms / Kafka acks=all)
+  # Этап 5: выбор транспорта событий — включается ровно один.
+  # Дефолт — RabbitMQ (этапы 3-4); Kafka включается профилем "kafka" ниже.
+  rabbitmq:
+    enabled: true
+  kafka:
+    enabled: false
+
+---
+# Kafka-режим (этап 5):
+#   docker compose --profile kafka up -d
+#   mvn -pl payment-service spring-boot:run -Dspring-boot.run.profiles=kafka
+# Payment-service читает OrderCreated из orders.events и публикует
+# PaymentCompleted в payments.events (key = orderId, manual offsets, DLT).
+spring:
+  config:
+    activate:
+      on-profile: kafka
+app:
+  rabbitmq:
+    enabled: false
+  kafka:
+    enabled: true

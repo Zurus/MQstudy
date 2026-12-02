@@ -1,7 +1,6 @@
 package com.example.mq.payment.service;
 
 import com.example.mq.common.OrderCreatedEvent;
-import com.example.mq.common.PaymentCompletedEvent;
 import com.example.mq.common.PaymentRequest;
 import com.example.mq.common.PaymentResponse;
 import com.example.mq.common.PaymentStatus;
@@ -9,7 +8,6 @@ import com.example.mq.common.errors.NonRetryableException;
 import com.example.mq.common.errors.TransientException;
 import com.example.mq.payment.api.NotFoundException;
 import com.example.mq.payment.domain.Payment;
-import com.example.mq.payment.events.PaymentEventPublisher;
 import com.example.mq.payment.persistence.PaymentRepository;
 import com.example.mq.payment.simulator.PaymentSimulator;
 import org.slf4j.Logger;
@@ -21,18 +19,23 @@ import java.util.Optional;
 import java.util.UUID;
 
 /**
- * Логика платежей (этап 3).
+ * Логика платежей (этап 3; этап 5 — Kafka-путь).
  *
- * handleOrderCreated — событийный путь. ВАЖНО: метод НЕ обёрнут в одну
- * транзакцию, каждая запись — своя транзакция (repository.save):
+ * Событийный путь (этап 5): {@link #processOrderCreated(OrderCreatedEvent)}
+ * — обработка БЕЗ публикации (создаёт/находит платёж, вызывает «шлюз»,
+ * завершает платёж). Публикацию PaymentCompleted делает ВНЕШНИЙ вызывающий —
+ * транспорт решает сам слушатель:
  * <ul>
- *   <li>платёж PENDING закоммичен ДО вызова «шлюза» — при transient-ошибке
- *       и retry он будет найден и обработан заново (не создаётся дубль);</li>
- *   <li>transient-ошибка → платёж остаётся PENDING, исключение уходит наверх
- *       (listener решит: retry-очередь или DLQ);</li>
- *   <li>non-retryable-ошибка → платёж FAILED (закоммичено), исключение —
- *       наверх (listener сразу направит сообщение в DLQ).</li>
+ *   <li>RabbitMQ-путь (этапы 3-4): OrderCreatedListener →
+ *       PaymentEventPublisher (topic + fanout);</li>
+ *   <li>Kafka-путь (этап 5): KafkaOrderCreatedListener →
+ *       KafkaPaymentEventPublisher (topic payments.events, key=orderId).</li>
  * </ul>
+ *
+ * ВАЖНО: процессинг НЕ обёрнут в одну транзакцию, каждая запись — своя
+ * транзакция (repository.save): платёж PENDING закоммичен ДО вызова «шлюза»
+ * — при transient-ошибке и retry он будет найден и обработан заново
+ * (не создаётся дубль).
  */
 @Service
 public class PaymentService {
@@ -41,22 +44,18 @@ public class PaymentService {
 
     private final PaymentRepository repository;
     private final PaymentSimulator simulator;
-    private final PaymentEventPublisher paymentEvents;
     private final PaymentMapper mapper;
 
     public PaymentService(PaymentRepository repository, PaymentSimulator simulator,
-                          PaymentEventPublisher paymentEvents, PaymentMapper mapper) {
+                          PaymentMapper mapper) {
         this.repository = repository;
         this.simulator = simulator;
-        this.paymentEvents = paymentEvents;
         this.mapper = mapper;
     }
 
     /**
-     * Обработка события OrderCreated (этап 3: idempotent skip + reprocess).
-     *
-     * Повторная доставка того же события (redelivery после «падения» consumer'а
-     * до ack, дубли из retry) не ломает состояние:
+     * Обработка события OrderCreated БЕЗ публикации (этап 5) — idempotent
+     * skip + reprocess (семантика этапа 3 сохранена):
      * <ul>
      *   <li>есть платёж COMPLETED → игнор (идемпотентность: не создаём дубль,
      *       не публикуем второй PaymentCompleted);</li>
@@ -65,45 +64,48 @@ public class PaymentService {
      *       transient-ошибка, шлюз мог уже «ожить»);</li>
      *   <li>платежа нет → создаём PENDING и обрабатываем.</li>
      * </ul>
+     *
+     * @return COMPLETED платёж, если эта обработка завершила платёж
+     *         (т.е. PaymentCompleted нужно опубликовать), или null при
+     *         идемпотентном skip
+     * @throws TransientException шлюз временно недоступен — платёж остаётся PENDING
+     * @throws NonRetryableException шлюз отклонил — платёж FAILED
      */
-    public void handleOrderCreated(OrderCreatedEvent event) {
+    public Payment processOrderCreated(OrderCreatedEvent event) {
         Optional<Payment> existing = repository.findByOrderId(event.orderId());
         if (existing.isPresent()) {
-            onDuplicateOrderCreated(existing.get(), event);
-            return;
+            Payment payment = existing.get();
+            if (payment.getStatus() == PaymentStatus.COMPLETED) {
+                log.info("Duplicate OrderCreated for order {} (eventId={}, correlationId={}): "
+                                + "payment {} already COMPLETED — idempotent skip, no re-publish",
+                        event.orderId(), event.eventId(), event.correlationId(), payment.getId());
+                return null;
+            }
+            if (payment.getStatus() == PaymentStatus.FAILED) {
+                log.info("Duplicate OrderCreated for order {} (eventId={}, correlationId={}): "
+                                + "payment {} already FAILED (declined) — skip, no re-publish",
+                        event.orderId(), event.eventId(), event.correlationId(), payment.getId());
+                return null;
+            }
+            // PENDING: ранняя попытка не завершилась (transient-ошибка) — пробуем снова
+            log.info("Reprocessing PENDING payment {} for order {} (eventId={}, correlationId={}) "
+                            + "— transient retry",
+                    payment.getId(), payment.getOrderId(), event.eventId(), event.correlationId());
+            return completeGateway(payment, event);
         }
 
         Payment payment = repository.save(Payment.start(event.orderId(), event.amount()));
         log.info("Payment {} created as PENDING for order {} (eventId={}, correlationId={})",
                 payment.getId(), payment.getOrderId(), event.eventId(), event.correlationId());
-        processGateway(payment, event);
-    }
-
-    private void onDuplicateOrderCreated(Payment payment, OrderCreatedEvent event) {
-        if (payment.getStatus() == PaymentStatus.COMPLETED) {
-            log.info("Duplicate OrderCreated for order {} (eventId={}, correlationId={}): "
-                    + "payment {} already COMPLETED — idempotent skip, no re-publish",
-                    event.orderId(), event.eventId(), event.correlationId(), payment.getId());
-            return;
-        }
-        if (payment.getStatus() == PaymentStatus.FAILED) {
-            log.info("Duplicate OrderCreated for order {} (eventId={}, correlationId={}): "
-                    + "payment {} already FAILED (declined) — skip, no re-publish",
-                    event.orderId(), event.eventId(), event.correlationId(), payment.getId());
-            return;
-        }
-        // PENDING: ранняя попытка не завершилась (transient-ошибка) — пробуем снова
-        log.info("Reprocessing PENDING payment {} for order {} (eventId={}, correlationId={}) "
-                        + "— transient retry",
-                payment.getId(), event.orderId(), event.eventId(), event.correlationId());
-        processGateway(payment, event);
+        return completeGateway(payment, event);
     }
 
     /**
-     * Вызов «шлюза» + запись результата + публикация PaymentCompleted.
+     * Вызов «шлюза» + запись результата (без публикации: куда отправлять
+     * PaymentCompleted — решает вызывающий, RabbitMQ-путь или Kafka-путь).
      * Транзакция НЕ нужна: каждый save — отдельная транзакция (см. класс).
      */
-    private void processGateway(Payment payment, OrderCreatedEvent event) {
+    private Payment completeGateway(Payment payment, OrderCreatedEvent event) {
         try {
             simulator.process();
         } catch (TransientException e) {
@@ -127,10 +129,7 @@ public class PaymentService {
         repository.save(payment);
         log.info("Payment {} for order {} is COMPLETED (eventId={}, correlationId={})",
                 payment.getId(), payment.getOrderId(), event.eventId(), event.correlationId());
-
-        paymentEvents.publishPaymentCompleted(PaymentCompletedEvent.forPayment(
-                payment.getId(), payment.getOrderId(), payment.getAmount(),
-                event.correlationId()));
+        return payment;
     }
 
     /**

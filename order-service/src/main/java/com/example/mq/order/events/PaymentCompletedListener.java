@@ -15,6 +15,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.amqp.core.Message;
 import org.springframework.amqp.core.MessageBuilder;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Component;
 
@@ -44,8 +45,12 @@ import java.io.IOException;
  * <p>Сообщение принимается сырым ({@link Message}): разбор JSON делаем сами,
  * чтобы «битое» сообщение ловилось здесь и уходило в DLQ с понятным логом,
  * а не с ошибкой конвертера в Spring-контейнере.
+ *
+ * <p><b>RabbitMQ-режим</b>: активен при {@code app.rabbitmq.enabled=true}
+ * (дефолт); в Kafka-режиме его заменяет KafkaPaymentCompletedListener.
  */
 @Component
+@ConditionalOnProperty(prefix = "app.rabbitmq", name = "enabled", havingValue = "true", matchIfMissing = true)
 public class PaymentCompletedListener {
 
     private static final Logger log = LoggerFactory.getLogger(PaymentCompletedListener.class);
