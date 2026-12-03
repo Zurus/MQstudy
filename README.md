@@ -13,9 +13,9 @@ partitions/keys/consumer groups, идемпотентность, saga, набл�
 | 2 | RabbitMQ: producer/consumer, exchange, queue, binding, manual ack | ✅ |
 | 3 | RabbitMQ: надёжность — manual ack, retry с backoff, DLQ, publisher confirms | ✅ |
 | 4 | RabbitMQ: routing — direct, topic, fanout (платежи — direct, доменные события — topic, аудит — fanout) | ✅ |
-| **5** | **Apache Kafka: topics, partitions, key=orderId, consumer groups, manual offsets, DLT (профиль `kafka`, параллельно с RabbitMQ)** | ✅ **текущий** |
-| 6 | Transactional outbox (publisher confirms уже есть с этапа 3), идемпотентность в БД | ⏳ |
-| 7 | Kafka: дубли, идемпотентность, DLQ (production-обработка) | ⏳ |
+| **5** | **Apache Kafka: topics, partitions, key=orderId, consumer groups, manual offsets, DLT (профиль `kafka`, параллельно с RabbitMQ)** | ✅ |
+| **6** | **Идемпотентность в БД: маркер eventId (маркер + бизнес-операция в одной транзакции), три уровня защиты (consumer / business / DB-unique)** | ✅ **текущий** |
+| 7 | Transactional outbox (publisher confirms уже есть с этапа 3) + production-надёжность Kafka (@RetryableTopic, обработка DLT) | ⏳ |
 | 8 | Saga с компенсациями | ⏳ |
 | 9 | Наблюдаемость: Micrometer, Prometheus, Grafana | ⏳ |
 | 10 | (опц.) финальная полировка | ⏳ |
@@ -442,25 +442,31 @@ mq-study/
 │       └── rabbit/          #   RabbitTopology — общие объявления топологии (этап 4)
 ├── order-service/           # :8080 — заказы
 │   └── src/.../order/
-│       ├── api/             # controller, DTO, ProblemDetail, GlobalExceptionHandler
-│       ├── domain/          # Order, OrderStatus
-│       ├── persistence/     # JPA repository
+│       ├── api/             # controller, DTO, ProblemDetail, GlobalExceptionHandler,
+│       │                    #   ConsumerFaultSimulatorController (этап 6: сбой до/после маркера)
+│       ├── domain/          # Order, OrderStatus, ProcessedPaymentEvent (маркер eventId, этап 6)
+│       ├── persistence/     # JPA repository (+ ProcessedPaymentEventRepository, этап 6)
+│       ├── simulator/       # ConsumerFaultSimulator (этап 6: one-shot «крах» внутри транзакции)
 │       ├── events/          # Rabbit: RabbitConfig, RabbitOrderEventPublisher, PaymentCompletedListener,
 │       │                    #   DeadLetterListener (manual ack + retry/DLQ);
 │       │                    #   Kafka (этап 5): KafkaConfig (KafkaAdmin + NewTopic-бёны),
 │       │                    #   KafkaOrderEventPublisher, KafkaPaymentCompletedListener,
 │       │                    #   KafkaDeadLetterListener (manual offsets + DLT)
-│       └── service/         # OrderService (createOrder + handlePaymentCompleted + cancel)
+│       └── service/         # OrderService (createOrder + handlePaymentCompleted + cancel;
+│                            #   этап 6: маркер eventId в одной транзакции с markPaid)
 ├── payment-service/         # :8081 — платежи
 │   └── src/.../payment/
-│       ├── api/             # controller ручных платежей, simulator-хуки, ProblemDetail
-│       ├── domain/          # Payment
-│       ├── persistence/     # JPA repository
+│       ├── api/             # controller ручных платежей, simulator-хуки, ProblemDetail,
+│       │                    #   ConsumerFaultSimulatorController (этап 6)
+│       ├── domain/          # Payment, ProcessedOrderEvent (маркер eventId, этап 6)
+│       ├── persistence/     # JPA repository (+ ProcessedOrderEventRepository, этап 6)
 │       ├── events/          # Rabbit: RabbitConfig, OrderCreatedListener, PaymentEventPublisher;
 │       │                    #   Kafka (этап 5): KafkaConfig, KafkaOrderCreatedListener,
 │       │                    #   KafkaPaymentEventPublisher, KafkaDeadLetterListener
-│       ├── service/         # PaymentService (processOrderCreated + ручные платежи)
-│       └── simulator/       # симуляция сбоев шлюза (fail-all / decline-all)
+│       ├── service/         # PaymentService (processOrderCreated + ручные платежи;
+│       │                    #   этап 6: маркер eventId в одной транзакции с платёжной операцией)
+│       └── simulator/       # симуляция сбоев шлюза (fail-all / decline-all) +
+│                            #   ConsumerFaultSimulator (этап 6)
 ├── inventory-service/       # :8082 — резерв товаров (RabbitMQ topic, этап 4)
 ├── notification-service/    # :8083 — уведомления (RabbitMQ topic, полиглотовая очередь, этап 4)
 └── audit-service/           # :8084 — аудит (RabbitMQ fanout, этап 4)
@@ -1047,7 +1053,8 @@ JSON-строки, а не бинарные объекты).
 Мы выбираем **at-least-once**: offset коммитится только после успешной
 обработки (`Acknowledgment.acknowledge()`), а дубли гасятся **идемпотентностью
 на стороне consumer'а** (этап 3: платёж по `orderId` — уникальный, повтор
-`OrderCreated` при `COMPLETED`/`FAILED` — no-op). Это и есть
+`OrderCreated` при `COMPLETED`/`FAILED` — no-op; этап 6: маркеры eventId —
+каждое событие обрабатывается ровно один раз). Это и есть
 «практический exactly-once» для бизнес-логики.
 
 ### Manual offset и обработка ошибок (аналог этапа 3, но «по-кафовски»)
@@ -1177,10 +1184,10 @@ curl -X DELETE http://localhost:8081/internal/simulator/decline-all
   затрагивает только платёжный дубль (order + payment). Полная миграция
   всех сервисов на Kafka — вне этапа.
 * **Kafka-транзакций / `@RetryableTopic` нет**: at-least-once +
-  идемпотентность (этап 3) достаточно для обучения.
+  идемпотентность (этапы 3 и 6) достаточно для обучения.
 * **Один узел, репликация 1** — без отказоустойчивости (KRaft + репликации —
   тема прод-операции, не обучения).
-* **Transactional outbox** НЕ добавлен (этап 6).
+* **Transactional outbox** НЕ добавлен (этап 7).
 
 ### Критерии завершения этапа 5
 
@@ -1196,3 +1203,273 @@ curl -X DELETE http://localhost:8081/internal/simulator/decline-all
 - [x] README: topic vs очередь, key/partition/offset/consumer group, semantics доставки, manual offset + DLT, сравнение RabbitMQ/Kafka, команды.
 - [x] `mvn verify` зелёный (74 unit; 23 интеграционных — при наличии Docker).
 - [x] Тег `stage-5`.
+
+## Этап 6: идемпотентность — маркер eventId в одной транзакции с бизнес-операцией
+
+Этап 5 дал **at-least-once** доставку: offset коммитится только после
+успешной обработки, поэтому **красный** дубль сообщения — не сбой, а
+рабочий режим Kafka. Задача этапа 6 — сделать так, чтобы дубль **не имел
+побочных эффектов**: одно и то же eventId обрабатывается ровно один раз.
+
+### Почему Kafka доставляет дубли (at-least-once — осознанный выбор)
+
+Дубли рождаются там, где между «обработал» и «закоммитил offset» может
+вставать крах:
+
+```
+consumer прочитал сообщение (offset=42)
+  → обработал (платёж в БД)
+  → [КРАХ / OOM / перезапуск / rebalance ДО acknowledge()]   ← окно
+  → offset 42 так и не закоммичен
+брокер: «consumer умер на offset 42» → доставляет offset 42 ещё раз
+```
+
+Почему именно **at-least-once**, а не at-most-once (коммит offset **до**
+обработки): at-most-once **теряет** сообщения при том же крахе — для
+платёжного сценария потеря `OrderCreated` (заказ не оплачен, клиент
+ждал) хуже, чем дубль (который можно отловить). Потеря не детектируется,
+дубль — детектируется по маркеру.
+
+Почему **exactly-once «из коробки» — не универсальное решение**:
+* Kafka-транзакции (EOS) атомарны **внутри Kafka**: producer'ы с одним
+  transaction-id пишут в топик атомарно, consumer с
+  `read_committed` + транзакционным коммитом offset'ов читает ровно
+  один раз. Но наш побочный эффект — **запись в PostgreSQL и вызов
+  платёжного шлюза**, а не запись в Kafka. Брокер не может откатить
+  чужую БД: «exactly-once» на границе «Kafka → внешний мир» всё равно
+  собирается из at-least-once + идемпотентности на consumer'е.
+* EOS требует от producer'а `transactional.id`, `initTransactions()`,
+  а от consumer'а — транзакционный коммит offset'ов в той же
+  Kafka-транзакции — это более строгие требования к настройкам и
+  производительности (и всё равно не покрывает side effects вне Kafka).
+* Для обучения важнее понять **механизм**, а не включить фичу:
+  идемпотентность consumer'а нужна в любом случае (ретрансмиссии
+  происходят и в EOS-сценариях на границе с внешними системами).
+
+Итог: **at-least-once + идемпотентность = «практический exactly-once»**
+для бизнес-операций (та же формулировка, что в этапе 5, — теперь она
+накрывает не только повтор `OrderCreated`, но и любое событие).
+
+### Idempotency key: eventId (а не orderId)
+
+`eventId` — UUID, который **producer создаёт один раз** при формировании
+события (`OrderCreatedEvent.forOrder` / `PaymentCompletedEvent.forPayment`)
+и который **едет в самом сообщении**. Это и есть idempotency key:
+* одно и то же eventId в N разных доставках = **одно** событие,
+  доставленное N раз;
+* два разных события (производитель переотправил заказ с новым
+  eventId) — разные key: их защищают уже **business**-ограничения
+  (unique `payments.order_id`, статусные переходы) — см. ниже.
+
+Маркеры — отдельные таблицы в БД каждого consumer'а (Flyway-миграции):
+
+| Сервис | Таблица | Маркирует |
+|---|---|---|
+| order-service | `processed_payment_events` (`V3`) | обработанные `PaymentCompleted` (event_id PK, order_id, payment_id, processed_at) |
+| payment-service | `processed_order_events` (`V2`) | обработанные `OrderCreated` (event_id PK, order_id, payment_id nullable, processed_at) |
+
+`event_id PRIMARY KEY` — это и есть **unique-ограничение на idempotency
+key**: БД физически не даст вставить второй маркер с тем же eventId.
+`payment_id` nullable в payment-таблице: маркер вставляется **до**
+платёжной операции (когда платёж ещё не создан), и дописывается в той
+же транзакции.
+
+### Три уровня идемпотентности (и чем они отличаются)
+
+| Уровень | Что защищает | Как | Когда срабатывает |
+|---|---|---|---|
+| **Consumer-level** | «это сообщение я уже видел» | маркер `eventId` в `processed_*_events` + `existsByEventId()` (быстрый путь) | redelivery **того же** события (тот же eventId) |
+| **Business-level** | «бизнес-состояние уже достигнуто» | unique `payments.order_id` (этап 1), `markPaid` no-op для не-CREATED (этап 4), повтор PENDING-платёжа добирается, а не дублируется | повторное событие с **новым** eventId, но тем же orderId; гонки «новый eventId, тот же orderId» |
+| **DB-level (unique constraint)** | «физически второго маркера/платёжа не будет» | `PRIMARY KEY (event_id)`, `UNIQUE (order_id)` | **конкурентная** гонка: две доставки одного eventId обрабатываются параллельно |
+
+Ключевая мысль: `existsByEventId()` — это **оптимизация и логирование**
+(«DUPLICATE … skipping»), а не гарантия. Гарантия — unique-ограничение:
+проверка `SELECT` и вставка маркера могут «разойтись» во времени
+(две параллельные доставки обе увидят `false`), и только БД разрешает
+гонку — один INSERT закоммитится, второй получит `unique_violation`.
+
+### Почему «проверить маркер вне транзакции» недостаточно
+
+Наивная схема (без единой транзакции):
+
+```
+1. if (existsByEventId(eventId)) return;   // проверка
+2. [бизнес-операция, commit]                // платёж / PAID
+3. insert маркер (commit)                   // «я обработал»
+```
+
+Окна, в которых она ломается:
+* **крах между 2 и 3**: платёж закоммичен, маркера нет → redelivery
+  проходит проверку из п.1 заново → **второй** платёж (business-level
+  уберёт дубль по order_id, но `OrderPaid` в order-service будет
+  опубликован дважды — маркер именно этого события не записан);
+* **крах между 1 и 2**: ничего не закоммичено — событие потеряно
+  «из учёта», хотя доставлено (переработается с нуля — терпимо, но
+  это уже не идемпотентность, а повезло);
+* **две параллельные доставки**: обе делают п.1, обе получают `false`,
+  обе делают п.2.
+
+Правильная схема (этап 6): **маркер и бизнес-операция — в одной
+транзакции**. Тогда:
+* commit → маркер **и** операция видны всем атомарно;
+* крах/откат в любой момент между ними → **ни** маркера, **ни**
+  операции — redelivery перерабатывает событие **с нуля** (нет ни
+  потери, ни «половины»);
+* гонка: маркер вставляется **до** бизнес-операции, и
+  unique-ограничение на `event_id` бьёт второго **до** вызова
+  платёжного шлюза / смены статуса (а не на финальном коммите).
+
+### Как это выглядит в коде
+
+**order-service — `OrderService.handlePaymentCompleted`** (одна `@Transactional`):
+
+```
+1. existsByEventId(eventId)?  → log DUPLICATE, return          (consumer-level)
+2. faultSimulator.trip(BEFORE_MARKER)                          (учебный сбой)
+3. save(ProcessedPaymentEvent.of(event)) + flush()
+     catch DataIntegrityViolation → markRollbackOnly, log, return  (DB-level, гонка)
+4. faultSimulator.trip(AFTER_MARKER)
+5. order: CREATED → PAID (markPaid + save)                     (business-level: no-op иначе)
+6. publishOrderPaid(...)   (publisher confirms, этап 3)
+```
+
+**payment-service — `PaymentService.processOrderCreated`**
+(`@Transactional(noRollbackFor = NonRetryableException.class)`):
+
+```
+1. existsByEventId(eventId)?  → log DUPLICATE, return null
+2. trip(BEFORE_MARKER)
+3. save(marker) + flush()
+     catch DataIntegrityViolation → markRollbackOnly, return null     (гонка по eventId)
+4. trip(AFTER_MARKER)
+5. findByOrderId:
+     - COMPLETED/FAILED  → return null (business-level: no re-publish)
+     - PENDING           → добираем тот же платёж (не дубль)
+     - нет               → save(Payment.start(...)) + flush()
+           catch DataIntegrityViolation → markRollbackOnly, return null (гонка по order_id)
+6. completeGateway: шлюз OK → COMPLETED; decline → FAILED + NonRetryable;
+   down → TransientException (вся транзакция откатится — ни платёжа, ни маркера)
+```
+
+Два обязательных момента:
+* **`flush()` после вставки маркера/платёжа.** `event_id` — назначаемый
+  `@Id` (UUID), поэтому без явного flush Hibernate выполнит INSERT только
+  на commit — и unique-конфликт в гонке всплыл бы **после** метода
+  (на коммите), наружу, как unexpected-ошибка. Явный flush переводит
+  INSERT в «сейчас, внутри метода», и `catch (DataIntegrityViolation)`
+  работает как задумано.
+* **`markRollbackOnly()` в catch гонки.** Hibernate-сессия после
+  unique_violation отравлена: дальше в ней JPA-операции делать нельзя.
+  Мы помечаем транзакцию rollback-only и **возвращаемся** (skip), ничего
+  не сохраняя. Проигравший гонку не бросает исключение наружу —
+  listener ack'ит сообщение как обработанное
+
+ (обработало победитель).
+
+### Учебный симулятор сбоев consumer'а
+
+`ConsumerFaultSimulator` (+ `ConsumerFaultSimulatorController`) в **обоих**
+сервисах: one-shot «крах» в одной из двух точек **внутри** транзакции
+обработки события. Это позволяет проверить аргумент об атомарности без
+настоящего убийства процесса:
+
+| Endpoint (order :8080 / payment :8081) | Точка сбоя |
+|---|---|
+| `POST /internal/simulator/fault/before-marker` | между получением события и сохранением маркера |
+| `POST /internal/simulator/fault/after-marker` | между сохранением маркера (INSERT уже в БД, не закоммичен) и бизнес-операцией |
+| `DELETE /internal/simulator/fault/{point}` | снять |
+
+Сбой одноразовый: срабатывает один раз, сам снимается, и следующая
+in-memory retry (этап 5) проходит успешно. `TransientException` →
+транзакция откатывается → в БД не остаётся **ни** маркера, **ни**
+бизнес-операции — ровно то, что доказывает «окон» между ними не существует.
+
+### Тесты этапа 6
+
+**Unit (Mockito; rollback не моделируется — только порядок операций):**
+* `OrderServiceTest` (18 тестов, +4): дубликат eventId → skip + лог
+  «DUPLICATE»; unique_violation на маркере → skip без побочных эффектов;
+  сбой before-marker → TransientException, one-shot, повтор проходит;
+  сбой after-marker → маркер вставлялся, бизнес-операция — нет.
+* `PaymentServiceTest` (17 тестов, +6): дубликат eventId → null без
+  прикосновения к платежам + лог; гонка на маркере → skip; гонка на
+  `order_id` (новый eventId, тот же orderId) → skip; сбой before/after
+  marker (one-shot).
+
+**Интеграция (Testcontainers: PostgreSQL + Kafka + реальный payment-service
+в одной JVM) — `IdempotencyIntegrationTest`, 8 тестов:**
+
+| Тест | Что доказывает |
+|---|---|
+| `singleOrderCreated_processedExactlyOnce` | 1 событие → 1 Payment (COMPLETED), 1 маркер, 1 PaymentCompleted в топике |
+| `threeIdenticalOrderCreated_singlePayment_singleMarker_noDlt` | 3 идентичных доставки → всё ещё 1 Payment/маркер/событие, DLT пусто |
+| `singlePaymentCompleted_orderPaidExactlyOnce` | 1 PaymentCompleted → PAID, 1 OrderPaid, по 1 маркеру в обеих БД |
+| `threeIdenticalPaymentCompleted_noSideEffects` | 3 дубля (оригинал дочитан из топика и отправлен заново) → 0 побочных эффектов |
+| `faultBeforeMarker_eventNotLost_processedOnRetry` | сбой до маркера → событие **не потеряно** (retry обработал), DLT пусто |
+| `faultAfterMarker_noInconsistentState` | сбой после маркера → маркер и платёж либо оба есть, либо оба нет (1 транзакция) |
+| `concurrentIdenticalOrderCreated_singlePayment_singleMarker` | 2 потока, 1 eventId, **реальное** PG-unique: 1 Payment, 1 маркер, 1 шлюз |
+| `concurrentIdenticalPaymentCompleted_orderPaidExactlyOnce` | 2 потока, 1 eventId: PAID, 1 маркер, 1 OrderPaid |
+
+Конкурентные тесты вызывают сервисы **напрямую** из двух потоков:
+unit-мок не способен смоделировать блокировку PostgreSQL на unique-индексе
+(второй INSERT ждёт commit первой транзакции) — это проверяется только
+на реальной БД. Без Docker-демона класс **пропускается** (как и все
+интеграционные).
+
+### Проверка руками (Kafka-режим)
+
+```bash
+docker compose --profile postgres --profile kafka up -d
+# order-service (:8080) и payment-service (:8081) — в Kafka-режиме
+# (app.kafka.enabled=true, app.rabbitmq.enabled=false — см. «Запуск»)
+
+# 1. happy path: дублей нет — маркеры по одному
+curl -s -XPOST localhost:8080/api/orders -H 'Content-Type: application/json' \
+     -d '{"customerId":"c1","amount":"100"}'
+#   → заказ PAID через 1-2s
+docker compose exec postgres psql -U app -d paymentdb \
+     -c 'select event_id, order_id, payment_id from processed_order_events;'
+docker compose exec postgres psql -U app -d orderdb \
+     -c 'select event_id, order_id, payment_id from processed_payment_events;'
+#   → по одной строке
+
+# 2. сбой «после маркера» (payment-service): первая попытка падает после
+#    INSERT маркера, retry перерабатывает — маркер и платёж по одному, DLT пусто
+curl -s -XPOST localhost:8081/internal/simulator/fault/after-marker
+curl -s -XPOST localhost:8080/api/orders -H 'Content-Type: application/json' \
+     -d '{"customerId":"c2","amount":"200"}'
+#   → лог payment-service: ERROR Simulated fault triggered at AFTER_MARKER
+#   → через ~0.6s заказ PAID, в processed_order_events ровно 1 строка
+curl -s -XDELETE localhost:8081/internal/simulator/fault/after-marker
+
+# 3. дубль «в лоб» (Kafka): отправить то же событие ещё раз
+./infra/kafka/kafka-view.sh tail orders.events 5      # взять key и value
+./infra/kafka/kafka-view.sh send orders.events <key> '<value-из-топика>'
+#   → лог payment-service: INFO DUPLICATE OrderCreated (eventId=…): skipping
+#   → в payments всё ещё одна строка, DLT пусто
+```
+
+### Ограничения этапа 6 (осознанно НЕ сделано — будет позже)
+
+* **OrderPaid публикуется внутри tx** (publisher confirm в одной
+  транзакции с БД): теоретическое окно «событие в Kafka, БД откатилась»
+  закрывается **transactional outbox** (этап 7).
+* **Маркеры не чистятся** (таблицы растут). Для обучения OK; в
+  production — TTL/архивация по `processed_at` (событие старше N дней
+  уже не доставится — retention topic ограничен).
+* **Unit-мок не моделирует rollback**: атомарность «маркер + операция»
+  проверяют только интеграционные тесты (реальная БД) — это осознанно:
+  сымитировать откат в Mockito нельзя честно.
+* **Гонка возможна только при параллельной обработке** одного eventId
+  (в Kafka-пути одно сообщение читает один consumer, поэтому на практике
+  до unique-ограничения доходит в основном при scale-out consumer'ов или
+  прямых вызовах — оба случая покрыты тестами).
+
+### Критерии завершения этапа 6
+
+- [x] order-service: `PaymentCompleted` → обработанные eventId хранятся в `processed_payment_events` (unique), обработка и маркер — в одной транзакции; дубликат логируется и пропускается.
+- [x] payment-service: `OrderCreated` → обработанные eventId в `processed_order_events`; второго `Payment` на одно eventId (и на один orderId) нет; атомарность — одна транзакция.
+- [x] README: почему Kafka даёт дубли, почему at-least-once, почему exactly-once — не универсальное решение, как idempotency key защищает, почему «проверка маркера вне транзакции» недостаточно; три уровня идемпотентности (consumer / business / DB-unique).
+- [x] Тесты: 1 событие → 1 обработка; 3 дубля OrderCreated → 1 Payment; 1 PaymentCompleted → 1 смена статуса; 3 дубля PaymentCompleted → без побочных эффектов; сбой до маркера → без потери; сбой после маркера → без некорректного состояния; конкурентные дубли → без дублей (8 интеграционных + 10 новых unit).
+- [x] `mvn verify` зелёный; интеграционные (Testcontainers) — при наличии Docker.
+- [x] Тег `stage-6`.

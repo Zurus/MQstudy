@@ -302,7 +302,9 @@ class KafkaIntegrationTest {
      * 6) Transient-ошибка (шлюз «падает»): listener payment-service
      *    повторяет обработку в памяти (backoff 200ms/400ms, max-retries=2),
      *    после исчерпания — сообщение в DLT orders.events.dlt.
-     *    Платёж остаётся PENDING, заказ — CREATED.
+     *    Этап 6: вся обработка (платёж + маркер eventId) — в одной
+     *    транзакции, откатывается целиком: ни строки платёжа (даже PENDING),
+     *    ни маркера не остаётся; заказ — CREATED.
      */
     @Test
     void transientError_retriesThenGoesToDlt() {
@@ -321,8 +323,9 @@ class KafkaIntegrationTest {
             assertThat(headerValue(dead, KafkaConstants.DL_SOURCE_TOPIC_HEADER))
                     .isEqualTo(KafkaConstants.ORDERS_EVENTS_TOPIC);
 
-            // платёж PENDING (не COMPLETED — шлюз ни разу не прошёл), заказ CREATED
-            assertThat(paymentStatus(orderId)).isEqualTo("PENDING");
+            // этап 6: платёжная транзакция откатилась целиком (вместе с маркером)
+            // — строки платёжа нет вообще, заказ CREATED
+            assertThat(paymentStatus(orderId)).isNull();
             assertThat(orderStatus(orderId)).isEqualTo("CREATED");
         } finally {
             paymentRest.exchange(paymentBaseUrl + "/internal/simulator/fail-all",

@@ -45,7 +45,8 @@ import static org.awaitility.Awaitility.await;
  * Сценарии:
  *  1. transient-ошибка (шлюз down) -> retry с backoff -> retry исчерпаны
  *     -> сообщение в DLQ с x-retry-count=3 и заголовком x-death;
- *     платёж остаётся PENDING, заказ CREATED;
+ *     этап 6: платёж не сохраняется (вся обработка — в одной транзакции
+ *     с маркером eventId — откатывается целиком), заказ CREATED;
  *  2. non-retryable ошибка (шлюз отклоняет) -> сразу в DLQ (x-retry-count=0);
  *     платёж FAILED, заказ CREATED.
  *
@@ -139,8 +140,9 @@ class ReliabilityIntegrationTest {
             assertThat(xDeath).isNotEmpty();
             assertThat(new String(dead.getBody(), StandardCharsets.UTF_8)).contains(orderId);
 
-            // состояние БД: платёж так и не прошёл (PENDING), заказ CREATED
-            assertThat(paymentStatus(orderId)).isEqualTo("PENDING");
+            // состояние БД: этап 6 — платёжная транзакция откатилась целиком
+            // (вместе с маркером eventId): строки платёжа нет вообще, заказ CREATED
+            assertThat(paymentStatus(orderId)).isNull();
             assertThat(orderStatus(orderId)).isEqualTo("CREATED");
         } finally {
             paymentRest.exchange(paymentBaseUrl + "/internal/simulator/fail-all",

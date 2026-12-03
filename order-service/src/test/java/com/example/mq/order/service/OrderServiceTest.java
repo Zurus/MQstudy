@@ -1,24 +1,33 @@
 package com.example.mq.order.service;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.example.mq.common.OrderCancelledEvent;
 import com.example.mq.common.OrderCreatedEvent;
 import com.example.mq.common.OrderPaidEvent;
 import com.example.mq.common.PaymentCompletedEvent;
 import com.example.mq.common.errors.EventPublishException;
+import com.example.mq.common.errors.TransientException;
 import com.example.mq.order.api.ConflictException;
 import com.example.mq.order.api.CreateOrderRequest;
 import com.example.mq.order.api.NotFoundException;
 import com.example.mq.order.api.OrderResponse;
 import com.example.mq.order.domain.Order;
 import com.example.mq.order.domain.OrderStatus;
+import com.example.mq.order.domain.ProcessedPaymentEvent;
 import com.example.mq.order.events.OrderEventPublisher;
 import com.example.mq.order.persistence.OrderRepository;
+import com.example.mq.order.persistence.ProcessedPaymentEventRepository;
+import com.example.mq.order.simulator.ConsumerFaultSimulator;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataIntegrityViolationException;
 
 import java.math.BigDecimal;
 import java.util.List;
@@ -47,6 +56,11 @@ class OrderServiceTest {
     @Mock
     private OrderEventPublisher orderEvents;
 
+    @Mock
+    private ProcessedPaymentEventRepository processedPaymentEvents;
+
+    private ConsumerFaultSimulator faultSimulator;
+
     private OrderService service;
 
     private final UUID orderId = UUID.randomUUID();
@@ -54,7 +68,9 @@ class OrderServiceTest {
 
     @BeforeEach
     void setUp() {
-        service = new OrderService(repository, orderEvents, new OrderMapper());
+        faultSimulator = new ConsumerFaultSimulator();
+        service = new OrderService(repository, orderEvents, processedPaymentEvents,
+                faultSimulator, new OrderMapper());
     }
 
     private PaymentCompletedEvent paymentCompleted(UUID id) {
@@ -169,6 +185,88 @@ class OrderServiceTest {
         assertThat(order.getStatus()).isEqualTo(OrderStatus.PAID);
         verify(repository, never()).save(any(Order.class));
         // идемпотентность: повтор PaymentCompleted не публикует второй OrderPaid
+        verify(orderEvents, never()).publishOrderPaid(any());
+    }
+
+    // ---------- идемпотентность (этап 6: маркер eventId) ----------
+
+    @Test
+    void handlePaymentCompleted_duplicateEventId_shouldSkipAndLogDuplicate() {
+        PaymentCompletedEvent event = paymentCompleted(orderId);
+        when(processedPaymentEvents.existsByEventId(event.eventId())).thenReturn(true);
+
+        Logger logger = (Logger) LoggerFactory.getLogger(OrderService.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            service.handlePaymentCompleted(event);
+        } finally {
+            logger.detachAppender(appender);
+        }
+
+        // без изменения состояния, без OrderPaid, без нового маркера
+        verify(repository, never()).findById(any());
+        verify(repository, never()).save(any(Order.class));
+        verify(orderEvents, never()).publishOrderPaid(any());
+        verify(processedPaymentEvents, never()).save(any(ProcessedPaymentEvent.class));
+
+        // дубликат залогирован (требование этапа 6)
+        assertThat(appender.list)
+                .anySatisfy(e -> assertThat(e.getFormattedMessage()).contains("DUPLICATE PaymentCompleted"));
+    }
+
+    @Test
+    void handlePaymentCompleted_concurrentDuplicate_uniqueViolation_shouldSkipWithoutSideEffects() {
+        PaymentCompletedEvent event = paymentCompleted(orderId);
+        when(processedPaymentEvents.save(any(ProcessedPaymentEvent.class)))
+                .thenThrow(new DataIntegrityViolationException(
+                        "duplicate key value violates unique constraint"));
+
+        // параллельная доставка того же eventId «проиграла гонку» —
+        // без исключения наружу и без побочных эффектов
+        service.handlePaymentCompleted(event);
+
+        verify(repository, never()).findById(any());
+        verify(repository, never()).save(any(Order.class));
+        verify(orderEvents, never()).publishOrderPaid(any());
+    }
+
+    @Test
+    void handlePaymentCompleted_faultBeforeMarker_shouldThrowTransientAndOneShotRecovers() {
+        Order order = Order.create("customer-1", amount);
+        PaymentCompletedEvent event = paymentCompleted(order.getId());
+        faultSimulator.arm(ConsumerFaultSimulator.FaultPoint.BEFORE_MARKER);
+
+        // сбой «между получением события и сохранением маркера»:
+        // транзакция откатывается, бизнес-операция не выполнена
+        assertThatThrownBy(() -> service.handlePaymentCompleted(event))
+                .isInstanceOf(TransientException.class);
+        verify(repository, never()).findById(any());
+        verify(orderEvents, never()).publishOrderPaid(any());
+
+        // one-shot: следующая доставка (in-memory retry) обрабатывается штатно
+        when(repository.findById(order.getId())).thenReturn(Optional.of(order));
+        when(repository.save(any(Order.class))).thenAnswer(inv -> inv.getArgument(0));
+        service.handlePaymentCompleted(event);
+
+        assertThat(order.getStatus()).isEqualTo(OrderStatus.PAID);
+        verify(orderEvents).publishOrderPaid(any());
+    }
+
+    @Test
+    void handlePaymentCompleted_faultAfterMarker_shouldThrowTransientWithoutBusinessOperation() {
+        Order order = Order.create("customer-1", amount);
+        PaymentCompletedEvent event = paymentCompleted(order.getId());
+        faultSimulator.arm(ConsumerFaultSimulator.FaultPoint.AFTER_MARKER);
+
+        // сбой «между сохранением маркера и бизнес-операцией»: маркер
+        // вставлялся, но не закоммичен (вся транзакция откатывается),
+        // бизнес-операция не выполнена — некорректного состояния нет
+        assertThatThrownBy(() -> service.handlePaymentCompleted(event))
+                .isInstanceOf(TransientException.class);
+        verify(processedPaymentEvents).save(any(ProcessedPaymentEvent.class));
+        verify(repository, never()).save(any(Order.class));
         verify(orderEvents, never()).publishOrderPaid(any());
     }
 
