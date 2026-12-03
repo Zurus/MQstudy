@@ -50,6 +50,15 @@ app:
       max-retries: 3      # сколько раз перепослать после первой неудачи
       backoff-base: 1s    # задержка = base * 2^attempt -> 1s, 2s, 4s
     confirm-timeout: 5s   # ожидание publisher confirm брокера (RabbitMQ / Kafka acks=all)
+  # Этап 7: transactional outbox (Kafka-режим): бизнес-транзакция пишет
+  # событие в таблицу outbox (рядом с заказами), relay асинхронно
+  # публикует из outbox в Kafka (at-least-once; дубли гасит идемпотентность
+  # consumer'а, этап 6). См. README «Этап 7».
+  outbox:
+    poll-interval: 500ms  # как часто relay опрашивает таблицу outbox
+    batch-size: 10        # сколько записей relay берёт за итерацию
+    max-retries: 5        # попыток публикации до FAILED (запись остаётся в таблице)
+    backoff-base: 1s      # задержка = base * 2^attempt -> 1s, 2s, 4s, ...
   # Этап 5: выбор транспорта событий — включается ровно один.
   # Дефолт — RabbitMQ (этапы 3-4); Kafka включается профилем "kafka" ниже.
   rabbitmq:

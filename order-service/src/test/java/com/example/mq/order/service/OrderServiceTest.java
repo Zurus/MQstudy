@@ -20,6 +20,7 @@ import com.example.mq.order.events.OrderEventPublisher;
 import com.example.mq.order.persistence.OrderRepository;
 import com.example.mq.order.persistence.ProcessedPaymentEventRepository;
 import com.example.mq.order.simulator.ConsumerFaultSimulator;
+import com.example.mq.order.simulator.OutboxFaultSimulator;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -39,6 +40,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -60,6 +62,7 @@ class OrderServiceTest {
     private ProcessedPaymentEventRepository processedPaymentEvents;
 
     private ConsumerFaultSimulator faultSimulator;
+    private OutboxFaultSimulator outboxFaultSimulator;
 
     private OrderService service;
 
@@ -69,8 +72,9 @@ class OrderServiceTest {
     @BeforeEach
     void setUp() {
         faultSimulator = new ConsumerFaultSimulator();
+        outboxFaultSimulator = new OutboxFaultSimulator();
         service = new OrderService(repository, orderEvents, processedPaymentEvents,
-                faultSimulator, new OrderMapper());
+                faultSimulator, outboxFaultSimulator, new OrderMapper());
     }
 
     private PaymentCompletedEvent paymentCompleted(UUID id) {
@@ -136,11 +140,32 @@ class OrderServiceTest {
                 new CreateOrderRequest("customer-1", amount), "corr-1"))
                 .isInstanceOf(EventPublishException.class);
 
-        // учебный эффект отсутствия outbox'а: заказ закоммичен CREATED, а события
-        // в брокере нет (расхождение БД и MQ — чиним на этапе 5)
+        // учебный эффект без outbox (Rabbit-режим): заказ закоммичен CREATED,
+        // а события в брокере нет (расхождение БД и MQ; в Kafka-режиме с
+        // этапа 7 это окно закрывает outbox — см. README «Этап 7»)
         ArgumentCaptor<Order> captor = ArgumentCaptor.forClass(Order.class);
         verify(repository).save(captor.capture());
         assertThat(captor.getValue().getStatus()).isEqualTo(OrderStatus.CREATED);
+    }
+
+    @Test
+    void createOrder_faultAfterOrderSave_shouldThrowTransientBeforeOutboxWrite() {
+        when(repository.save(any(Order.class))).thenAnswer(inv -> inv.getArgument(0));
+        outboxFaultSimulator.arm(OutboxFaultSimulator.FaultPoint.AFTER_ORDER_SAVE);
+
+        // Этап 7 (outbox): «краш» после сохранения заказа, до записи события
+        // в outbox — в той же транзакции. Откат: заказ НЕ закоммичен и в
+        // outbox-«публикатор» событие не попало (двойной разъезд БД/событие
+        // невозможен; в Rabbit-режиме этот сбой тоже откатывает транзакцию —
+        // заказ не остаётся «без события»).
+        assertThatThrownBy(() -> service.createOrder(
+                new CreateOrderRequest("customer-1", amount), "corr-1"))
+                .isInstanceOf(TransientException.class);
+        verify(orderEvents, never()).publishOrderCreated(any());
+
+        // one-shot: следующий вызов проходит — сбой сам снялся
+        service.createOrder(new CreateOrderRequest("customer-1", amount), "corr-2");
+        verify(orderEvents, times(1)).publishOrderCreated(any());
     }
 
     @Test

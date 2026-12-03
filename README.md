@@ -14,8 +14,8 @@ partitions/keys/consumer groups, идемпотентность, saga, набл�
 | 3 | RabbitMQ: надёжность — manual ack, retry с backoff, DLQ, publisher confirms | ✅ |
 | 4 | RabbitMQ: routing — direct, topic, fanout (платежи — direct, доменные события — topic, аудит — fanout) | ✅ |
 | **5** | **Apache Kafka: topics, partitions, key=orderId, consumer groups, manual offsets, DLT (профиль `kafka`, параллельно с RabbitMQ)** | ✅ |
-| **6** | **Идемпотентность в БД: маркер eventId (маркер + бизнес-операция в одной транзакции), три уровня защиты (consumer / business / DB-unique)** | ✅ **текущий** |
-| 7 | Transactional outbox (publisher confirms уже есть с этапа 3) + production-надёжность Kafka (@RetryableTopic, обработка DLT) | ⏳ |
+| **6** | **Идемпотентность в БД: маркер eventId (маркер + бизнес-операция в одной транзакции), три уровня защиты (consumer / business / DB-unique)** | ✅ |
+| **7** | **Transactional outbox (Kafka-режим: событие пишется в outbox в той же транзакции, что и заказ; relay публикует из outbox в Kafka, retry + backoff + FAILED)** | ✅ **текущий** |
 | 8 | Saga с компенсациями | ⏳ |
 | 9 | Наблюдаемость: Micrometer, Prometheus, Grafana | ⏳ |
 | 10 | (опц.) финальная полировка | ⏳ |
@@ -443,17 +443,29 @@ mq-study/
 ├── order-service/           # :8080 — заказы
 │   └── src/.../order/
 │       ├── api/             # controller, DTO, ProblemDetail, GlobalExceptionHandler,
-│       │                    #   ConsumerFaultSimulatorController (этап 6: сбой до/после маркера)
+│       │                    #   ConsumerFaultSimulatorController (этап 6: сбой до/после маркера),
+│       │                    #   OutboxFaultSimulatorController (этап 7: сбой вокруг outbox/relay)
 │       ├── domain/          # Order, OrderStatus, ProcessedPaymentEvent (маркер eventId, этап 6)
-│       ├── persistence/     # JPA repository (+ ProcessedPaymentEventRepository, этап 6)
-│       ├── simulator/       # ConsumerFaultSimulator (этап 6: one-shot «крах» внутри транзакции)
+│       ├── persistence/     # JPA repository (+ ProcessedPaymentEventRepository, этап 6;
+│       │                    #   + OutboxEntryRepository, этап 7)
+│       ├── simulator/       # ConsumerFaultSimulator (этап 6) + OutboxFaultSimulator (этап 7:
+│       │                    #   one-shot «краш» вокруг outbox: after-order-save / after-publish)
 │       ├── events/          # Rabbit: RabbitConfig, RabbitOrderEventPublisher, PaymentCompletedListener,
 │       │                    #   DeadLetterListener (manual ack + retry/DLQ);
-│       │                    #   Kafka (этап 5): KafkaConfig (KafkaAdmin + NewTopic-бёны),
-│       │                    #   KafkaOrderEventPublisher, KafkaPaymentCompletedListener,
+│       │                    #   Kafka (этап 5): KafkaConfig (KafkaAdmin + NewTopic-бёны;
+│       │                    #   с этапа 7 — MqProperties/OutboxProperties, max.block.ms),
+│       │                    #   KafkaOrderEventPublisher (с этапа 7 — OrderEventSender, ходит
+│       │                    #   в брокер только из relay), KafkaPaymentCompletedListener,
 │       │                    #   KafkaDeadLetterListener (manual offsets + DLT)
+│       ├── outbox/          # Этап 7: transactional outbox — OutboxEntry (таблица outbox),
+│       │                    #   OutboxEventType/OutboxStatus, OrderEventSender (порт к брокеру),
+│       │                    #   OutboxOrderEventPublisher (реализация OrderEventPublisher:
+│       │                    #   пишет событие в outbox, а не в Kafka), OutboxRelay
+│       │                    #   (scheduled poll → publish с ack → PROCESSED / retry+backoff / FAILED),
+│       │                    #   OutboxProperties (app.outbox.*)
 │       └── service/         # OrderService (createOrder + handlePaymentCompleted + cancel;
-│                            #   этап 6: маркер eventId в одной транзакции с markPaid)
+│                            #   этап 6: маркер eventId в одной транзакции с markPaid;
+│                            #   этап 7: событие пишется в outbox в той же транзакции, что и заказ)
 ├── payment-service/         # :8081 — платежи
 │   └── src/.../payment/
 │       ├── api/             # controller ручных платежей, simulator-хуки, ProblemDetail,
@@ -1187,7 +1199,10 @@ curl -X DELETE http://localhost:8081/internal/simulator/decline-all
   идемпотентность (этапы 3 и 6) достаточно для обучения.
 * **Один узел, репликация 1** — без отказоустойчивости (KRaft + репликации —
   тема прод-операции, не обучения).
-* **Transactional outbox** НЕ добавлен (этап 7).
+* **Transactional outbox** — реализован на этапе 7 (Kafka-режим): в этапе 5
+  событие OrderCreated публиковалось после commit бизнес-транзакции
+  (окно «commit OK — публикация потеряна»); теперь событие пишется в
+  outbox в той же транзакции, что и заказ (см. «Этап 7»).
 
 ### Критерии завершения этапа 5
 
@@ -1473,3 +1488,258 @@ curl -s -XDELETE localhost:8081/internal/simulator/fault/after-marker
 - [x] Тесты: 1 событие → 1 обработка; 3 дубля OrderCreated → 1 Payment; 1 PaymentCompleted → 1 смена статуса; 3 дубля PaymentCompleted → без побочных эффектов; сбой до маркера → без потери; сбой после маркера → без некорректного состояния; конкурентные дубли → без дублей (8 интеграционных + 10 новых unit).
 - [x] `mvn verify` зелёный; интеграционные (Testcontainers) — при наличии Docker.
 - [x] Тег `stage-6`.
+
+---
+
+## Этап 7: transactional outbox — событие живёт в одной транзакции с бизнес-данными
+
+**Проблема, которую закрывает этап:** запись «заказ в PostgreSQL» и факт
+«событие OrderCreated ушло (и обязано уйти) в Kafka» — это две
+независимые системы хранения. Распределённой транзакции «PostgreSQL +
+Kafka» в проекте нет (и не будет — 2PC между БД и брокером это
+сложность, лок на брокере и отдельный SPOF). Поэтому «двойной разъезд»
+возможен, и нужно решить, как он проявляется.
+
+### Почему «просто опубликовать событие» — не работает (dual write)
+
+Рассмотрим, что случается с заказом и событием `OrderCreated`, если
+опубликовать событие «как получится»:
+
+| Вариант | Что ломается |
+|---|---|
+| Публикация **до commit** бизнес-транзакции | Транзакция откатилась, а событие уже в топике — consumer получает «фантом» про несуществующий заказ |
+| Публикация **внутри** транзакции (broker call в `@Transactional`) | Тот же фантом при откате + broker call тянет БД-транзакцию: сеть, acks=all, ретраи producer'а держат соединение и локи |
+| Публикация **после commit** (так работали этапы 3/5 в Kafka-режиме) | Commit прошёл, дальше крах / broker недоступен / процесс убит — **заказ в БД есть, события нет**. Publisher confirms (этап 3) сужают окно («создал future — не дождались ack»), но не закрывают: между commit и ack всё ещё может быть крах. А REST уже вернул 500 — клиент видит расхождение явно |
+
+Во всех трёх случаях корень один: **решение «сделать заказ» и решение
+«событие доставлено» принимаются в разных системах, а согласовать их
+нечем**.
+
+### Transactional outbox: одна транзакция вместо двух решений
+
+Паттерн: событие **не публикуем**, а **пишем как запись в таблицу
+`outbox` той же PostgreSQL, в той же транзакции, что и бизнес-данные**:
+
+```
+POST /api/orders
+  └─ @Transactional (ОДНА транзакция PostgreSQL):
+       INSERT INTO orders (...)
+       INSERT INTO outbox (aggregate_type='Order', aggregate_id=orderId,
+                           event_type='ORDER_CREATED', payload=<JSON события
+                           с eventId>, status='PENDING')
+     COMMIT  ← «заказ создан» и «событие существует и обязано уйти»
+               закоммичены АТОМАРНО — это уже не dual write, а одна запись
+
+OutboxRelay (отдельный фоновый компонент, scheduled):
+  1. SELECT ... FROM outbox WHERE status='PENDING'
+        AND (next_retry_at IS NULL OR next_retry_at <= now())
+        ORDER BY id          -- хронология (identity)
+     LIMIT batch
+  2. по каждой записи:
+       publish в orders.events (key = orderId, acks=all)
+       ── broker подтвердил ──► UPDATE outbox SET status='PROCESSED',
+                                 processed_at=now()   (своя транзакция)
+       ── broker НЕ подтвердил ──► retry_count++,
+                                 next_retry_at = now + base*2^attempt
+                                 (после max-retries — status='FAILED',
+                                  запись ОСТАЁТСЯ в таблице)
+```
+
+Ключевое: **консистентность «данные + событие» гарантирует одна БД-
+транзакция, а «доставка события» — отдельная задача relay с retry и
+backoff**. Систем с независимым решением стало одна (PostgreSQL);
+Kafka для outbox — просто «почта», в которую relay кладёт уже
+закоммиченное событие.
+
+#### Сводка окон (куда ни ударь — рассинхрона нет)
+
+| Момент краха | Что в БД | Что в Kafka | Итог |
+|---|---|---|---|
+| до COMMIT бизнес-транзакции | ни заказа, ни outbox-записи (откат) | пусто | чисто: заказа нет, события нет |
+| после COMMIT, до работы relay | заказ + outbox PENDING | пусто | запись доживёт: relay (после рестарта) опубликует — **событие не теряется** |
+| после публикации, до пометки PROCESSED | outbox ещё PENDING | **2 записи** (relay повторит) | at-least-once: дубль с тем же `eventId` consumer гасит маркером (этап 6) |
+| broker недоступен | outbox PENDING, `retry_count++` (backoff) | пусто | после восстановления брокера relay догоняет |
+
+### Что делает relay (и что — нет)
+
+`OutboxRelay` (order-service, Kafka-режим):
+
+- **poll** каждые `app.outbox.poll-interval` (дефолт 500ms), батч
+  `app.outbox.batch-size` записей, **в порядке `id`** (identity =
+  хронология): события одного заказа уходят в топик в том порядке, в
+  каком произошли;
+- **publish с ожиданием подтверждения** (acks=all, этап 3): «опубликовано»
+  только если broker подтвердил. Без подтверждения — НЕ помечаем;
+- **retry с exponential backoff**: `next_retry_at = now + base * 2^attempt`
+  (`app.outbox.backoff-base`, дефолт 1s → 1s, 2s, 4s, ...);
+- **FAILED** после `app.outbox.max-retries` неудачных попыток: запись НЕ
+  удаляется — это явный сигнал «событие требует внимания» (инспекция,
+  ручной повтор, алерт — в проде; в учебном — просто строка в таблице);
+- **неисправимый payload** (битый JSON / неизвестный тип) — сразу FAILED
+  без публикации, батч продолжает (relay не застревает);
+- **transient-сбой публикацией останавливает батч**: более новые события
+  (включая другие заказы) ждут, пока устроится старшая запись — порядок
+  по ключу не нарушается (осознанное упрощение: остановка глобальная,
+  см. «Ограничения»).
+
+Relay **не** знает о бизнес-смысле событий: он десериализует payload в
+тип из `event_type` и зовёт порт `OrderEventSender`. В брокер от
+order-service ходит **только** relay — бизнес-транзакция broker call не
+содержит (проверь: `OrderService` -> `OrderEventPublisher` ->
+`OutboxOrderEventPublisher` -> `INSERT INTO outbox`).
+
+### Почему доставка outbox-путьем — at-least-once (и почему это ок)
+
+Окно «broker подтвердил, а пометку PROCESSED не закоммитил» (крах,
+сбой) outbox **не закрывает** — и закрывать его без
+broker-side транзакций (Kafka transactions, `transactional.id`) нельзя:
+«publish + mark» в двух системах. Поэтому outbox гарантирует
+**at-least-once**: запись может уйти в топик **дважды** (одинаковый
+`eventId`, одинаковые байты).
+
+Это не баг — это **требование** к consumer'ам: идемпотентность по
+`eventId` (этап 6). Связка:
+
+```
+outbox (этап 7)  : событие НЕ теряется, может дублироваться
+consumer (этап 6): дубликат по eventId пропускается (маркер + unique)
+──────────────────────────────────────────────────────────────
+итог             : «эффективно ровно один раз» (effectively-once)
+```
+
+Именно поэтому этап 6 (идемпотентность) — **обязательная** часть
+этапа 7, а не независимая тема: без маркера eventId републикация relay
+создала бы второй платёж / вторую смену статуса.
+
+### Что изменилось в коде (Kafka-режим)
+
+- **`V4__outbox.sql`** — таблица `outbox` (id BIGINT identity,
+  aggregate_type, aggregate_id, event_type, payload, created_at,
+  processed_at, retry_count, status, next_retry_at) + частичный индекс
+  на PENDING-записи.
+- **`OutboxEntry` / `OutboxEventType` / `OutboxStatus` /
+  `OutboxEntryRepository`** — сущность, типы, статусы, выбор
+  publishable-записей.
+- **`OutboxOrderEventPublisher`** — реализация
+  `OrderEventPublisher` при `app.kafka.enabled=true`: вместо вызова
+  брокера делает `INSERT INTO outbox` в текущей (REQUIRED)
+  бизнес-транзакции.
+- **`KafkaOrderEventPublisher`** — теперь реализует новый порт
+  `OrderEventSender` и вызывается **только relay** (blocking send с
+  ожиданием acks).
+- **`OutboxRelay`** — `@Scheduled` poll/publish/mark (описан выше).
+- **`OutboxProperties`** (`app.outbox.*`), `@EnableScheduling` в
+  `OrderApplication`.
+- **`OutboxFaultSimulator` + `/internal/outbox/**`** — учебные «крахи»:
+  `after-order-save` (сбой в бизнес-транзакции между заказом и outbox),
+  `after-publish` (сбой в relay между публикацией и пометкой),
+  `relay/pause` (relay «умер» после commit).
+- **`OrderService`** — в `createOrder` точка учебного сбоя
+  `AFTER_ORDER_SAVE` между `repository.save(order)` и записью события
+  (в Rabbit-режиме — та же точка, откатывает транзакцию).
+- **Баг, найденный и исправленный на этом этапе:** бён `MqProperties`
+  регистрировался только в `RabbitConfig` — в Kafka-режиме
+  (`app.rabbitmq.enabled=false`) контекст order-service и payment-service
+  **не поднимался** (`KafkaOrderEventPublisher`/Kafka-listener'ы требуют
+  MqProperties). Теперь `MqProperties` (+ `OutboxProperties`)
+  регистрируются в `KafkaConfig` обоих сервисов; регрессийный тест
+  `KafkaModeContextSmokeTest` (без Docker) страхует это.
+
+RabbitMQ-режим (дефолт) **не изменился**: события публикует publisher
+этапа 3 (publisher confirms) — окно «commit OK, публикация потеряна»
+там осознанно остаётся (паттерн транспорта-агностичен и применим к
+Rabbit-режиму так же; в учебном проекте outbox накрывает Kafka-путь,
+который и есть «основной» с этапа 5).
+
+### Тесты этапа 7
+
+| Сценарий (требование этапа) | Где покрыт |
+|---|---|
+| Order + запись outbox в одной транзакции | `OutboxIntegrationTest.createOrder_savesOrderAndOutboxRowAtomically` (E2E: REST 201 → заказ и outbox-строка на месте, payload с eventId) |
+| Сбой «после заказа, до outbox» → откат обоих | там же (one-shot сбой `after-order-save` → REST 500, ни заказа, ни outbox-записи) + unit `OrderServiceTest.createOrder_faultAfterOrderSave_...` |
+| Relay публикует событие из outbox в Kafka | `OutboxIntegrationTest.relay_publishesOrderCreatedToKafka` (E2E: 201 → запись в `orders.events` только после relay; платёж до COMPLETED) |
+| Пометка PROCESSED после подтверждения брокера | `OutboxIntegrationTest.outboxEntry_markedProcessedAfterKafkaAck` (E2E: status=PROCESSED, processed_at, retry_count=0) + unit `OutboxRelayTest.publishableEntry_publishedAndMarkedProcessed` |
+| Kafka недоступен → событие не теряется, retry+backoff, после восстановления — опубликовано | `OutboxIntegrationTest.kafkaDown_eventNotLost_republishedAfterRecovery` (E2E: `KAFKA.stop()` → REST 201, retry_count растёт, status PENDING; `KAFKA.start()` → заказ PAID, запись PROCESSED) + unit `OutboxRelayTest.transientPublishFailure_...`, `secondFailure_backoffDoubles`, `retriesExhausted_markFailed` |
+| Репликация (сбой между publish и mark) → consumer идемпотентен | `OutboxIntegrationTest.crashAfterPublish_beforeMarked_republishes_consumerSkipsDuplicate` (E2E: **2 записи** в топике с тем же eventId; 1 Payment, 1 маркер, 1 PaymentCompleted, DLT пусто) + unit `OutboxRelayTest.afterPublishFault_eventRepublished_notMarkedOnFirstPass` |
+| Сбой «между outbox-save и публикацией» (relay «умер») → без потерь | `OutboxIntegrationTest.relayPaused_eventAccumulatesInTable_publishedAfterResume` (E2E: pause → событие копится PENDING, в топике пусто; resume → PAID) |
+| Повреждённый payload / порядок батча / pause | unit: `corruptPayload_markFailedWithoutPublishing_batchContinues`, `transientPublishFailure_...StopsBatch`, `pausedRelay_doesNothing`, `nextRetryInFuture_skipped`, `alreadyProcessedEntry_skipped` |
+
+Локальный прогон (без Docker): `mvn test` — 136 тестов, 0 падений
+(41 Testcontainers-тест пропускается без Docker-демона). E2E из
+`OutboxIntegrationTest` поднимает реальные PostgreSQL + Kafka +
+payment-service.
+
+### Проверка руками (Kafka-режим)
+
+```bash
+docker compose --profile kafka up -d
+# терминал 1: order-service (kafka-профиль) + payment-service (kafka-профиль)
+
+# 1) обычный заказ: outbox-запись появляется и становится PROCESSED
+curl -s -X POST localhost:8080/api/orders -H 'Content-Type: application/json' \
+     -d '{"customerId":"c1","amount":"100.00"}'
+docker compose exec postgres psql -U app -d orderdb \
+  -c "SELECT id, event_type, status, retry_count, processed_at IS NOT NULL AS has_ts FROM outbox ORDER BY id DESC LIMIT 5;"
+
+# 2) relay «умер» после commit: события копятся, после resume уходят
+curl -s -X POST localhost:8080/internal/outbox/relay/pause -o /dev/null -w '%{http_code}\n'   # 204
+curl -s -X POST localhost:8080/api/orders -H 'Content-Type: application/json' -d '{"customerId":"c2","amount":"200.00"}'
+# (в топике orders.events записи ещё нет; в outbox — PENDING)
+curl -s -X DELETE localhost:8080/internal/outbox/relay/pause -o /dev/null -w '%{http_code}\n' # 204
+./infra/kafka/kafka-view.sh tail orders.events   # OrderCreated дошёл
+
+# 3) «краш» после публикации: репликация + идемпотентность consumer'а
+curl -s -X POST localhost:8080/internal/outbox/fault/after-publish -o /dev/null -w '%{http_code}\n' # 204
+curl -s -X POST localhost:8080/api/orders -H 'Content-Type: application/json' -d '{"customerId":"c3","amount":"300.00"}'
+./infra/kafka/kafka-view.sh tail orders.events   # OrderCreated с одним eventId — ДВАЖДЫ
+./infra/kafka/kafka-view.sh tail payments.events # PaymentCompleted — ОДИН раз (дубль проглочен)
+docker compose exec postgres psql -U app -d paymentdb \
+  -c "SELECT count(*) FROM payments; SELECT count(*) FROM processed_order_events;"
+```
+
+### Ограничения этапа 7 (осознанно НЕ сделано — будет позже)
+
+* **Polling, а не push**: событие «уходит» с задержкой до
+  `poll-interval` (500ms). Альтернатива — CDC (Debezium) на WAL —
+  вне учебного проекта.
+* **Один relay, без leases**: несколько инстансов order-service будут
+  публиковать одни и те же записи (consumer идемпотентен — не катастрофа,
+  но лишние дубли). Для scale-out — `SELECT ... FOR UPDATE SKIP LOCKED`
+  (захват строк) или внешний оркестратор.
+* **Глобальная остановка батча**: transient-сбой на одной записи
+  останавливает relay для ВСЕХ заказов (простота > хитрые per-key
+  очереди).
+* **FAILED без автоповтора**: запись остаётся для инспекции; «взять
+  FAILED и повторить» — ручная операция (или отдельный job).
+* **RabbitMQ-режим без outbox** (см. выше) — осознанно.
+* **Kafka-транзакций** (`transactional.id`, read-your-writes) по-прежнему
+  нет: at-least-once + идемпотентность достаточно (этапы 3/6/7).
+
+### Критерии завершения этапа 7
+
+- [x] Таблица `outbox` со всеми полями (id, aggregate_type, aggregate_id,
+      event_type, payload, created_at, processed_at, retry_count, status)
+      (+ next_retry_at для backoff) — миграция `V4__outbox.sql`.
+- [x] `POST /api/orders` (Kafka-режим): `Order` и запись outbox — в одной
+      PostgreSQL-транзакции; прямой публикации из бизнес-транзакции нет
+      (реализация `OrderEventPublisher` пишет в outbox).
+- [x] Отдельный relay: читает PENDING (в хронологическом порядке),
+      публикует в `orders.events` (key=orderId, acks=all), помечает
+      PROCESSED после подтверждения брокера.
+- [x] Sibling-faults: retry с exponential backoff (`retry_count++`,
+      `next_retry_at`), FAILED после `max-retries` (запись остаётся),
+      повреждённый payload — FAILED без публикации, transient-сбой
+      останавливает батч.
+- [x] Идемпотентность consumer'а по eventId (этап 6) гасит дубли
+      републикации (E2E: 2 записи в топике → 1 Payment, 1 маркер, 1
+      PaymentCompleted, DLT пусто).
+- [x] Тесты: unit (publisher→outbox, relay: publish/mark/retry/backoff/
+      FAILED/pause/corrupt-payload/batch-order) + E2E `OutboxIntegrationTest`
+      (атомарность, relay-публикация, PROCESSED, Kafka-down → не потеря,
+      pause → копится → публикуется, сбой publish/mark → репликация +
+      идемпотентность) + регрессийный `KafkaModeContextSmokeTest`.
+- [x] README: dual write, publish-after-commit, outbox, роль relay,
+      at-least-once + идемпотентность consumer'а, проверка руками.
+- [x] Найден и исправлен баг этапа 5: `MqProperties` не регистрировался
+      в Kafka-режиме (контекст не поднимался) — `KafkaConfig` обоих
+      сервисов + регрессийный тест.

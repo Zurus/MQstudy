@@ -15,6 +15,7 @@ import com.example.mq.order.events.OrderEventPublisher;
 import com.example.mq.order.persistence.OrderRepository;
 import com.example.mq.order.persistence.ProcessedPaymentEventRepository;
 import com.example.mq.order.simulator.ConsumerFaultSimulator;
+import com.example.mq.order.simulator.OutboxFaultSimulator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -31,7 +32,9 @@ import java.util.UUID;
  * Бизнес-логика заказа (этапы 2-6):
  *
  * <ul>
- *   <li>создание: сохранение CREATED + публикация OrderCreated (этап 2);</li>
+ *   <li>создание: сохранение CREATED + публикация OrderCreated (этап 2);
+ *       с этапа 7 (Kafka-режим) событие пишется в outbox в той же
+ *       транзакции, в брокер ходит relay;</li>
  *   <li>оплата: обработка PaymentCompleted -> CREATED -> PAID + OrderPaid
  *       (этап 4; с этапа 6 — идемпотентно по eventId);</li>
  *   <li>отмена: CREATED -> CANCELLED + OrderCancelled (этап 4).</li>
@@ -46,17 +49,20 @@ public class OrderService {
     private final OrderEventPublisher orderEvents;
     private final ProcessedPaymentEventRepository processedPaymentEvents;
     private final ConsumerFaultSimulator faultSimulator;
+    private final OutboxFaultSimulator outboxFaultSimulator;
     private final OrderMapper mapper;
 
     public OrderService(OrderRepository repository,
                         OrderEventPublisher orderEvents,
                         ProcessedPaymentEventRepository processedPaymentEvents,
                         ConsumerFaultSimulator faultSimulator,
+                        OutboxFaultSimulator outboxFaultSimulator,
                         OrderMapper mapper) {
         this.repository = repository;
         this.orderEvents = orderEvents;
         this.processedPaymentEvents = processedPaymentEvents;
         this.faultSimulator = faultSimulator;
+        this.outboxFaultSimulator = outboxFaultSimulator;
         this.mapper = mapper;
     }
 
@@ -64,10 +70,12 @@ public class OrderService {
      * Создание заказа: сохраняем CREATED и публикуем OrderCreated
      * (event = факт создания, а не «заказ в статусе»).
      *
-     * <p>publisher confirms (этап 3): если брокер не подтвердил публикацию,
-     * {@link com.example.mq.common.errors.EventPublishException} уходит наверх
-     * (REST 500). Заказ при этом закоммичен — клиент видит расхождение
-     * явно, а не молча (полное решение — outbox, этап 7).
+     * <p>Этап 7 (Kafka-режим): «публикация» = запись события в таблицу
+     * outbox в ЭТОЙ транзакции (OutboxOrderEventPublisher). Заказ и
+     * outbox-запись закоммичатся вместе — dual write «заказ в БД, события
+     * нет» (и наоборот) невозможен. В брокер ходит relay (OutboxRelay).
+     * RabbitMQ-режим (дефолт) — подтверждённая публикация (этап 3):
+     * неподтверждённая публикация -> EventPublishException -> 500.
      *
      * <p>correlationId берём из заголовка X-Correlation-Id; если клиент не
      * передал — генерируем новый. Один и тот же id затем пройдёт через
@@ -81,6 +89,10 @@ public class OrderService {
 
         Order order = Order.create(request.customerId(), request.amount(), correlationId);
         order = repository.save(order);
+        // Учебное окно сбоя (этап 7, тесты/демо): «краш» после сохранения
+        // заказа, до записи outbox — в той же транзакции. Откат: ни заказа,
+        // ни outbox-записи (атомарность — см. README «Этап 7»).
+        outboxFaultSimulator.trip(OutboxFaultSimulator.FaultPoint.AFTER_ORDER_SAVE);
         log.info("Order {} created for customer {} (correlationId={}).",
                 order.getId(), order.getCustomerId(), correlationId);
 

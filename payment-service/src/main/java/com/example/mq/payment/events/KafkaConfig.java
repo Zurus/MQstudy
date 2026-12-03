@@ -1,5 +1,6 @@
 package com.example.mq.payment.events;
 
+import com.example.mq.common.MqProperties;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.producer.ProducerConfig;
@@ -7,6 +8,7 @@ import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.kafka.annotation.EnableKafka;
@@ -37,6 +39,10 @@ import java.util.Map;
 @Configuration
 @EnableKafka
 @ConditionalOnProperty(prefix = "app.kafka", name = "enabled", havingValue = "true")
+// MqProperties регистрируется здесь, а не только в RabbitConfig: в Kafka-
+// режиме RabbitConfig выключен, а MqProperties нужен Kafka-listener'у
+// (in-memory retry) и publisher'у (acks=all, таймаут).
+@EnableConfigurationProperties(MqProperties.class)
 public class KafkaConfig {
 
     @Bean

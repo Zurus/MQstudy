@@ -1,6 +1,8 @@
 package com.example.mq.order.events;
 
 import com.example.mq.common.KafkaConstants;
+import com.example.mq.common.MqProperties;
+import com.example.mq.order.outbox.OutboxProperties;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.producer.ProducerConfig;
@@ -8,6 +10,7 @@ import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.kafka.annotation.EnableKafka;
@@ -44,6 +47,9 @@ import java.util.Map;
 @Configuration
 @EnableKafka
 @ConditionalOnProperty(prefix = "app.kafka", name = "enabled", havingValue = "true")
+// Этап 7: MqProperties здесь, а не только в RabbitConfig — в Kafka-режиме
+// RabbitConfig выключен, а MqProperties нужен и Kafka-publisher'у/relay'ю.
+@EnableConfigurationProperties({MqProperties.class, OutboxProperties.class})
 public class KafkaConfig {
 
     static final int EVENTS_PARTITIONS = 3;
@@ -103,6 +109,9 @@ public class KafkaConfig {
         props.put(ProducerConfig.ACKS_CONFIG, "all");
         props.put(ProducerConfig.RETRIES_CONFIG, 5);
         props.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, 10_000);
+        // Этап 7: relay блокирует на send/ack; без явного max.block.ms
+        // KafkaException летел бы почти сразу при недоступном брокере.
+        props.put(ProducerConfig.MAX_BLOCK_MS_CONFIG, 5000);
         return new DefaultKafkaProducerFactory<>(props);
     }
 

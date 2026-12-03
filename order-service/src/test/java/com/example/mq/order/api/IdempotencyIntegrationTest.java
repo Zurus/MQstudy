@@ -250,6 +250,10 @@ class IdempotencyIntegrationTest {
         assertThat(paymentMarkerCount(orderId)).as("маркер OrderCreated (paymentdb)").isEqualTo(1);
         assertThat(orderMarkerCount(orderId)).as("маркер PaymentCompleted (orderdb)").isEqualTo(1);
         assertThat(countRecords(KafkaConstants.PAYMENTS_EVENTS_TOPIC, orderId)).isEqualTo(1);
+        // OrderPaid пишется в outbox вместе со сменой статуса (этап 7) —
+        // в топик его относит relay, ждём
+        await().atMost(10, TimeUnit.SECONDS).pollInterval(300, TimeUnit.MILLISECONDS)
+                .until(() -> countOrderPaid(orderId) == 1);
         assertThat(countOrderPaid(orderId)).as("OrderPaid в orders.events").isEqualTo(1);
     }
 
@@ -274,6 +278,9 @@ class IdempotencyIntegrationTest {
         // все четыре записи (1 оригинал + 3 дубля) уже в топике
         await().atMost(30, TimeUnit.SECONDS).pollInterval(300, TimeUnit.MILLISECONDS)
                 .until(() -> countRecords(KafkaConstants.PAYMENTS_EVENTS_TOPIC, orderId) == 4);
+        // OrderPaid — из outbox (этап 7): ждём доставку relay'ем
+        await().atMost(10, TimeUnit.SECONDS).pollInterval(300, TimeUnit.MILLISECONDS)
+                .until(() -> countOrderPaid(orderId) == 1);
         Thread.sleep(2000); // дубли прочитаны и пропущены по маркеру
         // (негативные ассерты ниже стабильны после этого)
 
@@ -433,6 +440,9 @@ class IdempotencyIntegrationTest {
         assertThat(errors).isEmpty();
         assertThat(orderStatus(orderId)).isEqualTo("PAID");
         assertThat(orderMarkerCount(orderId)).as("ровно один маркер eventId").isEqualTo(1);
+        // OrderPaid записан в outbox транзакцией (этап 7) — ждём relay
+        await().atMost(10, TimeUnit.SECONDS).pollInterval(300, TimeUnit.MILLISECONDS)
+                .until(() -> countOrderPaid(orderId) == 1);
         assertThat(countOrderPaid(orderId)).as("ровно один OrderPaid").isEqualTo(1);
     }
 
