@@ -2,51 +2,23 @@ package com.example.mq.inventory.events;
 
 import com.example.mq.common.InventoryFailedEvent;
 import com.example.mq.common.InventoryReservedEvent;
-import com.example.mq.common.RabbitConstants;
-import com.example.mq.common.publishing.ConfirmingPublisher;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import org.springframework.stereotype.Component;
 
 /**
- * Producer inventory-service (этап 4): InventoryReserved / InventoryFailed.
+ * Порт публикации событий инвентаря (этап 8).
  *
- * Маршрутизация: TOPIC exchange (routing key inventory.reserved /
- * inventory.failed — функциональных потребителей нет, это «конец ветки»
- * сценария) + FANOUT (копия в audit-service).
- *
- * Publisher confirms как и у других producer'ов (этап 3).
+ * <p>Реализации (включается ровно одна, как и у других сервисов):
+ * <ul>
+ *   <li>{@link RabbitInventoryEventPublisher} — RabbitMQ (этап 4, дефолт):
+ *       TOPIC exchange (inventory.reserved / inventory.failed) + копия в
+ *       FANOUT для audit;</li>
+ *   <li>{@link KafkaInventoryEventPublisher} — Kafka (этап 8, saga):
+ *       topic inventory.events, key = orderId, тип события — заголовок
+ *       x-event-type.</li>
+ * </ul>
  */
-@Component
-public class InventoryEventPublisher {
+public interface InventoryEventPublisher {
 
-    private static final Logger log = LoggerFactory.getLogger(InventoryEventPublisher.class);
+    void publishInventoryReserved(InventoryReservedEvent event);
 
-    private final ConfirmingPublisher publisher;
-
-    public InventoryEventPublisher(ConfirmingPublisher publisher) {
-        this.publisher = publisher;
-    }
-
-    public void publishInventoryReserved(InventoryReservedEvent event) {
-        log.info("Publishing InventoryReserved (publisher confirms on): eventId={}, orderId={}, "
-                        + "correlationId={} -> {} + {}",
-                event.eventId(), event.orderId(), event.correlationId(),
-                RabbitConstants.EXCHANGE, RabbitConstants.EXCHANGE_FANOUT);
-        publisher.publish(RabbitConstants.EXCHANGE, RabbitConstants.INVENTORY_RESERVED_ROUTING_KEY,
-                "InventoryReserved " + event.eventId(), event);
-        publisher.publish(RabbitConstants.EXCHANGE_FANOUT, RabbitConstants.INVENTORY_RESERVED_ROUTING_KEY,
-                "InventoryReserved " + event.eventId(), event);
-    }
-
-    public void publishInventoryFailed(InventoryFailedEvent event) {
-        log.info("Publishing InventoryFailed (publisher confirms on): eventId={}, orderId={}, "
-                        + "reason={}, correlationId={} -> {} + {}",
-                event.eventId(), event.orderId(), event.reason(), event.correlationId(),
-                RabbitConstants.EXCHANGE, RabbitConstants.EXCHANGE_FANOUT);
-        publisher.publish(RabbitConstants.EXCHANGE, RabbitConstants.INVENTORY_FAILED_ROUTING_KEY,
-                "InventoryFailed " + event.eventId(), event);
-        publisher.publish(RabbitConstants.EXCHANGE_FANOUT, RabbitConstants.INVENTORY_FAILED_ROUTING_KEY,
-                "InventoryFailed " + event.eventId(), event);
-    }
+    void publishInventoryFailed(InventoryFailedEvent event);
 }

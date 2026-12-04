@@ -53,6 +53,11 @@ public class ProcessedOrderEvent {
         return new ProcessedOrderEvent(event.eventId(), event.orderId(), Instant.now());
     }
 
+    /** Этап 8: общий конструктор (для OrderCancelled и других событий потока). */
+    public static ProcessedOrderEvent of(UUID eventId, UUID orderId) {
+        return new ProcessedOrderEvent(eventId, orderId, Instant.now());
+    }
+
     public void setPaymentId(UUID paymentId) {
         this.paymentId = paymentId;
     }

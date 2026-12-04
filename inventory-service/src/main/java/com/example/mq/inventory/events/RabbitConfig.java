@@ -6,6 +6,7 @@ import com.example.mq.common.rabbit.RabbitTopology;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.amqp.rabbit.connection.ConnectionFactory;
 import org.springframework.amqp.support.converter.Jackson2JsonMessageConverter;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -19,6 +20,7 @@ import org.springframework.context.annotation.Import;
  * fanout-копия для audit). Вся топология — в общем {@link RabbitTopology}.
  */
 @Configuration
+@ConditionalOnProperty(prefix = "app.rabbitmq", name = "enabled", havingValue = "true", matchIfMissing = true)
 @EnableConfigurationProperties(MqProperties.class)
 @Import(RabbitTopology.class)
 public class RabbitConfig {

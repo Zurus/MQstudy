@@ -1,9 +1,13 @@
 package com.example.mq.order.service;
 
+import com.example.mq.common.InventoryFailedEvent;
+import com.example.mq.common.InventoryReservedEvent;
 import com.example.mq.common.OrderCancelledEvent;
 import com.example.mq.common.OrderCreatedEvent;
+import com.example.mq.common.OrderFailedEvent;
 import com.example.mq.common.OrderPaidEvent;
 import com.example.mq.common.PaymentCompletedEvent;
+import com.example.mq.common.PaymentRefundedEvent;
 import com.example.mq.order.api.ConflictException;
 import com.example.mq.order.api.CreateOrderRequest;
 import com.example.mq.order.api.NotFoundException;
@@ -11,9 +15,11 @@ import com.example.mq.order.api.OrderResponse;
 import com.example.mq.order.domain.Order;
 import com.example.mq.order.domain.OrderStatus;
 import com.example.mq.order.domain.ProcessedPaymentEvent;
+import com.example.mq.order.domain.ProcessedSagaEvent;
 import com.example.mq.order.events.OrderEventPublisher;
 import com.example.mq.order.persistence.OrderRepository;
 import com.example.mq.order.persistence.ProcessedPaymentEventRepository;
+import com.example.mq.order.persistence.ProcessedSagaEventRepository;
 import com.example.mq.order.simulator.ConsumerFaultSimulator;
 import com.example.mq.order.simulator.OutboxFaultSimulator;
 import org.slf4j.Logger;
@@ -29,15 +35,24 @@ import java.util.List;
 import java.util.UUID;
 
 /**
- * Бизнес-логика заказа (этапы 2-6):
+ * Бизнес-логика заказа (этапы 2-8).
  *
  * <ul>
- *   <li>создание: сохранение CREATED + публикация OrderCreated (этап 2);
- *       с этапа 7 (Kafka-режим) событие пишется в outbox в той же
- *       транзакции, в брокер ходит relay;</li>
- *   <li>оплата: обработка PaymentCompleted -> CREATED -> PAID + OrderPaid
- *       (этап 4; с этапа 6 — идемпотентно по eventId);</li>
- *   <li>отмена: CREATED -> CANCELLED + OrderCancelled (этап 4).</li>
+ *   <li>создание: сохранение CREATED + OrderCreated (этап 2; с этапа 7
+ *       (Kafka-режим) событие пишется в outbox в той же транзакции);</li>
+ *   <li>оплата: PaymentCompleted -> CREATED -> PAID + OrderPaid (этап 4,
+ *       идемпотентно по eventId с этапа 6);</li>
+ *   <li>этап 8 (saga, хореография):
+ *       <ul>
+ *         <li>InventoryReserved -> PAID -> CONFIRMED (успешный сценарий);</li>
+ *         <li>InventoryFailed -> PAID -> CANCELLING + OrderCancelled
+ *             (ИНЦИАЦИЯ компенсации — вернуть платёж);</li>
+ *         <li>PaymentRefunded -> CANCELLING -> CANCELLED (компенсация
+ *             завершена);</li>
+ *         <li>InventoryFailed на CREATED (сбой до оплаты) -> FAILED
+ *             (компенсация не нужна — платить нечего).</li>
+ *       </ul></li>
+ *   <li>отмена (REST, этап 4): CREATED -> CANCELLED + OrderCancelled.</li>
  * </ul>
  */
 @Service
@@ -48,6 +63,7 @@ public class OrderService {
     private final OrderRepository repository;
     private final OrderEventPublisher orderEvents;
     private final ProcessedPaymentEventRepository processedPaymentEvents;
+    private final ProcessedSagaEventRepository processedSagaEvents;
     private final ConsumerFaultSimulator faultSimulator;
     private final OutboxFaultSimulator outboxFaultSimulator;
     private final OrderMapper mapper;
@@ -55,12 +71,14 @@ public class OrderService {
     public OrderService(OrderRepository repository,
                         OrderEventPublisher orderEvents,
                         ProcessedPaymentEventRepository processedPaymentEvents,
+                        ProcessedSagaEventRepository processedSagaEvents,
                         ConsumerFaultSimulator faultSimulator,
                         OutboxFaultSimulator outboxFaultSimulator,
                         OrderMapper mapper) {
         this.repository = repository;
         this.orderEvents = orderEvents;
         this.processedPaymentEvents = processedPaymentEvents;
+        this.processedSagaEvents = processedSagaEvents;
         this.faultSimulator = faultSimulator;
         this.outboxFaultSimulator = outboxFaultSimulator;
         this.mapper = mapper;
@@ -70,16 +88,12 @@ public class OrderService {
      * Создание заказа: сохраняем CREATED и публикуем OrderCreated
      * (event = факт создания, а не «заказ в статусе»).
      *
-     * <p>Этап 7 (Kafka-режим): «публикация» = запись события в таблицу
-     * outbox в ЭТОЙ транзакции (OutboxOrderEventPublisher). Заказ и
-     * outbox-запись закоммичатся вместе — dual write «заказ в БД, события
-     * нет» (и наоборот) невозможен. В брокер ходит relay (OutboxRelay).
-     * RabbitMQ-режим (дефолт) — подтверждённая публикация (этап 3):
-     * неподтверждённая публикация -> EventPublishException -> 500.
+     * <p>Этап 8: в OrderCreated попадают productId/quantity — payment-service
+     * перенесёт их в PaymentCompleted, и inventory-service зарезервирует
+     * именно этот товар.
      *
-     * <p>correlationId берём из заголовка X-Correlation-Id; если клиент не
-     * передал — генерируем новый. Один и тот же id затем пройдёт через
-     * все события сценария (OrderCreated -> PaymentCompleted -> OrderPaid).
+     * <p>Этап 7 (Kafka-режим): «публикация» = запись события в таблицу
+     * outbox в ЭТОЙ транзакции. В брокер ходит relay (OutboxRelay).
      */
     @Transactional
     public OrderResponse createOrder(CreateOrderRequest request, String correlationIdHeader) {
@@ -87,48 +101,30 @@ public class OrderService {
                 ? correlationIdHeader
                 : UUID.randomUUID().toString();
 
-        Order order = Order.create(request.customerId(), request.amount(), correlationId);
+        Order order = Order.create(request.customerId(), request.amount(),
+                request.productId(), request.quantity(), correlationId);
         order = repository.save(order);
         // Учебное окно сбоя (этап 7, тесты/демо): «краш» после сохранения
         // заказа, до записи outbox — в той же транзакции. Откат: ни заказа,
         // ни outbox-записи (атомарность — см. README «Этап 7»).
         outboxFaultSimulator.trip(OutboxFaultSimulator.FaultPoint.AFTER_ORDER_SAVE);
-        log.info("Order {} created for customer {} (correlationId={}).",
-                order.getId(), order.getCustomerId(), correlationId);
+        log.info("Order {} created for customer {} (product={}, qty={}, correlationId={}).",
+                order.getId(), order.getCustomerId(), order.getProductId(),
+                order.getQuantity(), correlationId);
 
         orderEvents.publishOrderCreated(OrderCreatedEvent.forOrder(
-                order.getId(), order.getCustomerId(), order.getAmount(), correlationId));
+                order.getId(), order.getCustomerId(), order.getAmount(),
+                order.getProductId(), order.getQuantity(), correlationId));
 
         return mapper.toResponse(order);
     }
 
     /**
-     * Обработка события PaymentCompleted (RabbitMQ- или Kafka-listener):
-     * CREATED -> PAID + публикация OrderPaid (notification + audit).
-     *
-     * <p><b>Этап 6 — идемпотентность.</b> Каждое eventId обрабатывается
-     * ровно один раз. Маркер (unique-ограничение на eventId) и бизнес-
-     * операция (CREATED -> PAID + OrderPaid) выполняются в ОДНОЙ транзакции:
-     * либо оба закоммичатся, либо ни одно. Окна «обработал, но маркер не
-     * сохранил» и «маркер сохранил, но не обработал» не существуют —
-     * крах в любой момент = полный откат = событие будет переработано
-     * целиком при следующей доставке.
-     *
-     * <p>Дубликат (Kafka at-least-once доставляет одно и то же событие
-     * повторно) логируется и НЕ перерабатывается. Защита двухуровневая:
-     * <ol>
-     *   <li>проверка existsByEventId() — типичный случай (redelivery после
-     *       commit), без исключения;</li>
-     *   <li>unique-ограничение — конкурентный случай: две доставки одного
-     *       eventId обрабатываются параллельно; транзакция, вставившая
-     *       маркер первой, побеждает, проигравший получает
-     *       unique_violation и откатывается без побочных эффектов.</li>
-     * </ol>
-     * См. README «Этап 6».
+     * Обработка события PaymentCompleted: CREATED -> PAID + OrderPaid.
+     * Идемпотентность по eventId (этап 6) — см. README «Этап 6».
      */
     @Transactional
     public void handlePaymentCompleted(PaymentCompletedEvent event) {
-        // 1) Быстрая проверка дубликата (типичный случай: redelivery после commit)
         if (processedPaymentEvents.existsByEventId(event.eventId())) {
             log.info("DUPLICATE PaymentCompleted (eventId={}, orderId={}, paymentId={}, correlationId={}): "
                     + "already processed — skipping (no state change, no OrderPaid)",
@@ -136,12 +132,6 @@ public class OrderService {
             return;
         }
 
-        // 2) Маркер eventId — в той же транзакции, что и бизнес-операция.
-        //    Unique-ограничение на event_id разрешает конкурентную гонку.
-        //    flush() обязателен: eventId — назначаемый @Id, без явного flush
-        //    Hibernate выполнил бы INSERT только на commit — и unique-конфликт
-        //    всплыл бы уже после метода (на коммите), а не здесь, внутри.
-        //    INSERT маркера должен попасть в БД ДО бизнес-операции.
         faultSimulator.trip(ConsumerFaultSimulator.FaultPoint.BEFORE_MARKER);
         try {
             processedPaymentEvents.save(ProcessedPaymentEvent.of(event));
@@ -155,7 +145,6 @@ public class OrderService {
         }
         faultSimulator.trip(ConsumerFaultSimulator.FaultPoint.AFTER_MARKER);
 
-        // 3) Бизнес-операция (в той же транзакции, что и маркер)
         Order order = repository.findById(event.orderId()).orElse(null);
         if (order == null) {
             log.warn("PaymentCompleted for unknown order {} (eventId={}, paymentId={}, correlationId={}) "
@@ -174,22 +163,175 @@ public class OrderService {
         repository.save(order);
         log.info("Order {} marked PAID (paymentId={}, correlationId={}).",
                 order.getId(), event.paymentId(), event.correlationId());
-        // событие публикует listener? НЕТ: публикация здесь — в той же
-        // транзакции, что и смена статуса и маркер (см. README «Этап 6»)
+        // публикация в той же транзакции, что и смена статуса и маркер
+        // (этап 6/7: outbox в Kafka-режиме, Rabbit в Rabbit-режиме)
         orderEvents.publishOrderPaid(OrderPaidEvent.forOrder(
                 order.getId(), order.getAmount(), event.correlationId()));
     }
 
+    // ==================== Этап 8: saga (хореография) ====================
+
+    /**
+     * Событие InventoryReserved (успешный сценарий): PAID -> CONFIRMED.
+     *
+     * <p>Только PAID: это означает, что и платёж завершён, и товар
+     * зарезервирован — saga завершена. Заказы в другом статусе
+     * (например, уже CANCELLING/CONFIRMED) — ignore: повторная доставка
+     * не создаёт побочных эффектов. Идемпотентность — по eventId
+     * (маркер processed_saga_events, этап 6-механика).
+     */
+    @Transactional
+    public void handleInventoryReserved(InventoryReservedEvent event) {
+        if (saveSagaMarker(event.eventId(), "INVENTORY_RESERVED", event.orderId())) {
+            return; // дубликат — уже обработано
+        }
+
+        Order order = repository.findById(event.orderId()).orElse(null);
+        if (order == null) {
+            log.warn("InventoryReserved for unknown order {} (eventId={}, correlationId={}) "
+                            + "— event logged and ack'ed (no state change).",
+                    event.orderId(), event.eventId(), event.correlationId());
+            return;
+        }
+        if (order.getStatus() != OrderStatus.PAID) {
+            log.info("InventoryReserved (eventId={}) for order {} with status {} — ignoring "
+                            + "(only PAID can be confirmed).",
+                    event.eventId(), order.getId(), order.getStatus());
+            return;
+        }
+
+        order.markConfirmed();
+        repository.save(order);
+        log.info("Order {} CONFIRMED (saga happy path complete: payment + inventory "
+                        + "reserved). correlationId={}",
+                order.getId(), event.correlationId());
+    }
+
+    /**
+     * Событие InventoryFailed (сбойный сценарий): ИНЦИАЦИЯ компенсации.
+     *
+     * <ul>
+     *   <li>PAID -> CANCELLING + публикация OrderCancelled — компенсирующее
+     *       действие: payment-service вернёт средства (COMPLETED -> REFUNDED)
+     *       и опубликует PaymentRefunded;</li>
+     *   <li>CREATED -> FAILED + OrderFailed — сбой ДО оплаты: возвращать
+     *       нечего, компенсирующее действие не нужно;</li>
+     *   <li>остальные статусы (CANCELLING/CANCELLED/CONFIRMED/FAILED) —
+     *       ignore: повтор InventoryFailed не запускает ВТОРУЮ компенсацию
+     *       (защита двухуровневая: маркер eventId + guard по статусу).</li>
+     * </ul>
+     */
+    @Transactional
+    public void handleInventoryFailed(InventoryFailedEvent event) {
+        if (saveSagaMarker(event.eventId(), "INVENTORY_FAILED", event.orderId())) {
+            return; // дубликат — компенсация уже запущена (или не нужна)
+        }
+
+        Order order = repository.findById(event.orderId()).orElse(null);
+        if (order == null) {
+            log.warn("InventoryFailed for unknown order {} (eventId={}, correlationId={}) "
+                            + "— event logged and ack'ed (no state change).",
+                    event.orderId(), event.eventId(), event.correlationId());
+            return;
+        }
+
+        if (order.getStatus() == OrderStatus.PAID) {
+            order.markCancelling();
+            repository.save(order);
+            // Компенсирующее действие: вернуть платёж. Публикация в той же
+            // транзакции, что и CANCELLING + маркер: OrderCancelled
+            // «не потеряется» при крахе (outbox/Rabbit) и не уйдёт дважды
+            // (маркер eventId).
+            orderEvents.publishOrderCancelled(OrderCancelledEvent.forOrder(
+                    order.getId(), event.correlationId()));
+            log.info("Order {} CANCELLING: compensation INITIATED (OrderCancelled published, "
+                            + "reason: {}). correlationId={}",
+                    order.getId(), event.reason(), event.correlationId());
+        } else if (order.getStatus() == OrderStatus.CREATED) {
+            // Сбой до оплаты: платить нечего, компенсация платежа не нужна
+            order.markFailed();
+            repository.save(order);
+            orderEvents.publishOrderFailed(OrderFailedEvent.forOrder(
+                    order.getId(), event.reason(), event.correlationId()));
+            log.info("Order {} FAILED (saga failed before payment; no compensation needed, "
+                            + "reason: {}). correlationId={}",
+                    order.getId(), event.reason(), event.correlationId());
+        } else {
+            log.info("InventoryFailed (eventId={}) for order {} with status {} — ignoring "
+                            + "(no second compensation).",
+                    event.eventId(), order.getId(), order.getStatus());
+        }
+    }
+
+    /**
+     * Событие PaymentRefunded (завершение компенсации):
+     * CANCELLING -> CANCELLED.
+     *
+     * <p>Платёж возвращён — saga в сбойном сценарии завершена. Другой
+     * статус — ignore (повтор PaymentRefunded не создаёт побочных эффектов:
+     * ни новых событий, ни изменения состояния).
+     */
+    @Transactional
+    public void handlePaymentRefunded(PaymentRefundedEvent event) {
+        if (saveSagaMarker(event.eventId(), "PAYMENT_REFUNDED", event.orderId())) {
+            return; // дубликат — уже обработано
+        }
+
+        Order order = repository.findById(event.orderId()).orElse(null);
+        if (order == null) {
+            log.warn("PaymentRefunded for unknown order {} (eventId={}, paymentId={}, correlationId={}) "
+                            + "— event logged and ack'ed (no state change).",
+                    event.orderId(), event.eventId(), event.paymentId(), event.correlationId());
+            return;
+        }
+        if (order.getStatus() != OrderStatus.CANCELLING) {
+            log.info("PaymentRefunded (eventId={}) for order {} with status {} — ignoring "
+                            + "(only CANCELLING can be cancelled by refund).",
+                    event.eventId(), order.getId(), order.getStatus());
+            return;
+        }
+
+        order.markCancelled();
+        repository.save(order);
+        log.info("Order {} CANCELLED: payment refund confirmed — compensation complete. "
+                        + "correlationId={}",
+                order.getId(), event.correlationId());
+    }
+
+    /**
+     * Маркер saga-события eventId в той же транзакции, что и бизнес-операция.
+     *
+     * @return true — дубликат (событие уже обработано; ничего не делать).
+     */
+    private boolean saveSagaMarker(UUID eventId, String eventType, UUID orderId) {
+        if (processedSagaEvents.existsByEventId(eventId)) {
+            log.info("DUPLICATE saga event (type={}, eventId={}, orderId={}): already processed "
+                    + "— skipping (no state change, no re-publish).",
+                    eventType, eventId, orderId);
+            return true;
+        }
+        try {
+            processedSagaEvents.save(ProcessedSagaEvent.of(eventId, eventType, orderId));
+            processedSagaEvents.flush();
+            return false;
+        } catch (DataIntegrityViolationException e) {
+            // конкурентная гонка двух доставок: проигравший откатывается
+            markRollbackOnly();
+            log.info("DUPLICATE saga event (type={}, eventId={}, orderId={}): concurrent duplicate "
+                    + "lost the race on unique(event_id) — skipping.",
+                    eventType, eventId, orderId);
+            return true;
+        }
+    }
+
+    // ==================== Отмена заказа (REST, этап 4) ====================
+
     /**
      * Отмена заказа (этап 4): CREATED -> CANCELLED + OrderCancelled.
      *
-     * <p>Идемпотентен: повторный вызов для уже отменённого заказа — no-op
-     * (состояние не меняется, событие не публикуется повторно).
-     * Отмена оплаченного (PAID) или неизвестного заказа — 409 / 404.
-     *
-     * <p>publisher confirms (этап 3): неподтверждённая публикация
-     * OrderCancelled -> EventPublishException -> 500, статус заказа
-     * остаётся прежним (явное расхождение, не молчаливая потеря).
+     * <p>Идемпотентен: повторный вызов для уже отменённого заказа — no-op.
+     * Заказ в любом другом статусе (PAID/CANCELLING/CONFIRMED/FAILED) — 409:
+     * оплаченный заказ отменяется ТОЛЬКО через saga-компенсацию (этап 8).
      */
     @Transactional
     public OrderResponse cancelOrder(UUID orderId) {
@@ -200,9 +342,10 @@ public class OrderService {
             log.info("Cancel requested for order {} already CANCELLED — idempotent no-op.", orderId);
             return mapper.toResponse(order);
         }
-        if (order.getStatus() == OrderStatus.PAID) {
+        if (order.getStatus() != OrderStatus.CREATED) {
             throw new ConflictException("Order " + orderId + " is " + order.getStatus()
-                    + " and cannot be cancelled");
+                    + " and cannot be cancelled via REST (paid orders are compensated "
+                    + "by the saga, stage 8)");
         }
 
         order.markCancelled();

@@ -15,8 +15,8 @@ partitions/keys/consumer groups, идемпотентность, saga, набл�
 | 4 | RabbitMQ: routing — direct, topic, fanout (платежи — direct, доменные события — topic, аудит — fanout) | ✅ |
 | **5** | **Apache Kafka: topics, partitions, key=orderId, consumer groups, manual offsets, DLT (профиль `kafka`, параллельно с RabbitMQ)** | ✅ |
 | **6** | **Идемпотентность в БД: маркер eventId (маркер + бизнес-операция в одной транзакции), три уровня защиты (consumer / business / DB-unique)** | ✅ |
-| **7** | **Transactional outbox (Kafka-режим: событие пишется в outbox в той же транзакции, что и заказ; relay публикует из outbox в Kafka, retry + backoff + FAILED)** | ✅ **текущий** |
-| 8 | Saga с компенсациями | ⏳ |
+| **7** | **Transactional outbox (Kafka-режим: событие пишется в outbox в той же транзакции, что и заказ; relay публикует из outbox в Kafka, retry + backoff + FAILED)** | ✅ |
+| **8** | **Saga с компенсациями (choreography на Kafka: order + payment + inventory, заказ CONFIRMED / компенсация до CANCELLED) + 8B — конкурентная обработка и идемпотентность** | ✅ **текущий** |
 | 9 | Наблюдаемость: Micrometer, Prometheus, Grafana | ⏳ |
 | 10 | (опц.) финальная полировка | ⏳ |
 
@@ -1743,3 +1743,651 @@ docker compose exec postgres psql -U app -d paymentdb \
 - [x] Найден и исправлен баг этапа 5: `MqProperties` не регистрировался
       в Kafka-режиме (контекст не поднимался) — `KafkaConfig` обоих
       сервисов + регрессийный тест.
+
+## Этап 8: saga с компенсациями — заказ, платёж, товар
+
+### Что такое saga
+
+**Saga** — это способ согласовать бизнес-процесс, который распят по нескольким
+сервисам и их БД, БЕЗ распределённой транзакции. Saga = последовательность
+**локальных транзакций** (каждый сервис меняет только свою БД и публикует
+событие) + **компенсирующие действия** (отмотка уже выполненного, если что-то
+сломалось).
+
+Классический пример — наш: чтобы подтвердить заказ, нужно (1) создать заказ
+(order-service), (2) удержать деньги (payment-service), (3) зарезервировать
+товар (inventory-service). Ни одна БД не знает о других. Если на шаге 3 товара
+нет — нужно вернуть деньги на шаге 2 и отменить заказ. Это и есть
+компенсация.
+
+### Почему saga — это НЕ распределённая транзакция
+
+| | Распределённая транзакция (2PC) | Saga |
+|---|---|---|
+| Атомарность | «всё или ничего» через 2-phase commit | нет атомарности: каждый шаг — отдельная локальная транзакция |
+| Промежуточное состояние | его нет (внешние видят результат целиком) | ЕСТЬ: после шага 2 деньги удержаны, а товара ещё нет |
+| Что делать при сбое | откатить всё (abort) | **компенсировать**: выполнить обратные действия |
+| Координатор | транзакционный менеджер блокирует ресурсы | нет (choreography) — сервисы реагируют на события |
+| Блокировки | да, пока транзакция жива | нет — сервисы свободны между шагами |
+
+Следствие: saga **должна быть спроектирована на промежуточные состояния** —
+каждый сервис обязан уметь и «добрать», и «откатить» свой шаг
+(идемпотентность + компенсация), потому что наблюдатель (клиент, другой
+сервис) может увидеть состояние «заказ есть, деньги удержаны, товара нет».
+Это нормально — оно **конечное** и **устранимое** компенсацией.
+
+### Orchestration vs choreography — и почему мы выбрали choreography
+
+- **Orchestration** — есть центральный координатор (saga-оркестратор), который
+  говорит каждому сервису, что делать дальше («оплати», «резервируй»,
+  «отмени»). Плюсы: весь сценарий виден в одном месте, легко читать.
+  Минусы: координатор — единая точка отказа и узкое место; он должен знать
+  протоколы всех участников; добавить участника = менять координатора.
+- **Choreography** — координатора нет. Каждый сервис **реагирует на события**,
+  которые слышит, и публикует свои. Следующий шаг «вырастает» из
+  предыдущего события. Плюсы: сервисы независимы (новый участник = новый
+  consumer, никого переписывать не надо), нет единой точки отказа. Минусы:
+  сценарий «размазан» по сервисам, его нужно собирать в голове по
+  событийной схеме.
+
+**Мы выбрали choreography** — это естественное продолжение событийной
+архитектуры проекта (этапы 2-7): участники уже общаются только событиями,
+Kafka даёт порядок внутри заказа (key=orderId), а идемпотентность (этап 6)
+уже гарантирует, что дубли событий безопасны. Ценой стала необходимость
+держать событийную схему (ниже) в README — это и есть «документация
+оркестрации».
+
+### Событийная схема (choreography)
+
+Успешный сценарий:
+
+```
+order-service            Kafka                payment-service         inventory-service
+      |                     |                        |                        |
+      | POST /api/orders    |                        |                        |
+      |  Order: CREATED     |                        |                        |
+      |  + outbox           |                        |                        |
+      |-- OrderCreated ---->| (orders.events)        |                        |
+      |  key=orderId        |------------------------>|                        |
+      |                     |                        | платёж COMPLETED       |
+      |                     |     PaymentCompleted --| (paymentdb)            |
+      |                     | (payments.events,      |                        |
+      |                     |  key=orderId)          |                        |
+      |  [orders-group]     |                [inventory-group]                |
+      |                     |                        |                        |
+      | Order: PAID         |                        | PaymentCompleted       |
+      |                     |                        |  резерв товара:        |
+      |                     |                        |  RESERVED,             |
+      |                     |                        |  inventory_items:      |
+      |                     |                        |  available-qty,        |
+      |                     |                        |  reserved+qty          |
+      |                     |    InventoryReserved ---|                        |
+      |                     | (inventory.events,     |                        |
+      |                     |  key=orderId)          |                        |
+      |  [orders-inventory-group]                    |                        |
+      |                     |                        |                        |
+      | Order: CONFIRMED    |                        |                        |
+      v                     v                        v                        v
+saga завершена: заказ подтверждён, деньги удержаны, товар зарезервирован
+```
+
+Сценарий компенсации (товара нет):
+
+```
+... до PaymentCompleted / PAID — то же самое ...
+
+inventory-service: резерв невозможен (нет товара / мало остатка / симулятор)
+  Reservation: FAILED -> InventoryFailed (inventory.events, key=orderId)
+        |
+        v
+order-service: Order PAID -> CANCELLING + OrderCancelled (outbox -> orders.events)
+        |
+        v
+payment-service: Payment COMPLETED -> REFUNDED (возврат)
+        + PaymentRefunded (payments.events, key=orderId)
+        |
+        v
+order-service: Order CANCELLING -> CANCELLED
+  saga завершена компенсацией: деньги возвращены, товар не тронут
+```
+
+Отдельная ветка: `InventoryFailed`, когда платёж ещё не прошёл
+(заказ в `CREATED`) — компенсировать нечего, заказ сразу `FAILED`
+(+ событие `OrderFailed` для аудита/уведомлений).
+
+### Состояния
+
+Заказ (`orders.status`):
+
+```
+CREATED --PaymentCompleted--> PAID --InventoryReserved--> CONFIRMED   (успех)
+   |                            |
+   | InventoryFailed            | InventoryFailed
+   | (сбой до оплаты)           v
+   |                       CANCELLING --PaymentRefunded--> CANCELLED (компенсация)
+   v
+FAILED
+```
+
+Платёж (`payments.status`): `PENDING -> COMPLETED`, `COMPLETED -> REFUNDED`
+(компенсация), `PENDING -> FAILED` (шлюз отклонил).
+
+Резерв (`reservations.status`): `RESERVED` (успех), `RELEASED` (товар
+освобождён), `FAILED` (не удалось зарезервировать; `failure_reason` — почему).
+
+Товар (`inventory_items`): `available_quantity` / `reserved_quantity`,
+`@Version` (optimistic lock) — параллельные резервы одного товара не
+перепродают: проигравший UPDATE получает `OptimisticLockException`
+(transient -> bounded retry в listener'е).
+
+### Компенсирующие действия (что именно «откатывает»)
+
+| Событие, вызвавшее сбой | Компенсация | Кого касается |
+|---|---|---|
+| `InventoryFailed` при `PAID` | возврат денег: `COMPLETED -> REFUNDED` | payment-service |
+| `InventoryFailed` при `CREATED` | возвращать нечего — просто `FAILED` | order-service |
+
+Важные свойства:
+
+- **Компенсация — это действие, а не откат.** Платёжный шлюз не умеет
+  «отменить» удержание; он умеет сделать **возврат** — новое, осмысленное
+  действие со своим событием (`PaymentRefunded`).
+- **Компенсация не теряется при сбое.** Маркер eventId + refund — в одной
+  транзакции (механика этапа 6): сбой между ними откатывает оба, и
+  redelivery повторит компенсацию с нуля.
+- **Повтор компенсации безопасен.** Дубликат `OrderCancelled` (тот же
+  eventId) не возвращает деньги второй раз (маркер), а платёж уже
+  `REFUNDED` — статусная защита тоже не даст.
+- **Дубли `InventoryFailed` не запускают вторую компенсацию** —
+  `processed_saga_events` в order-service.
+
+### События (модуль `common`)
+
+| Событие | Кто публикует | Топик | Кто потребляет | Что делает |
+|---|---|---|---|---|
+| `OrderCreated` | order-service (outbox -> relay) | `orders.events` | payment-service | создать/завершить платёж |
+| `OrderCancelled` | order-service (outbox -> relay) | `orders.events` | payment-service | **компенсация**: возврат |
+| `OrderFailed` | order-service (outbox -> relay) | `orders.events` | (аудит/уведомления) | заказ не спасён |
+| `PaymentCompleted` | payment-service | `payments.events` | order-service, inventory-service | заказ -> PAID; зарезервировать товар |
+| `PaymentRefunded` | payment-service | `payments.events` | order-service | заказ -> CANCELLED (конец компенсации) |
+| `InventoryReserved` | inventory-service | `inventory.events` | order-service | заказ -> CONFIRMED (конец успеха) |
+| `InventoryFailed` | inventory-service | `inventory.events` | order-service | запустить компенсацию / FAILED |
+
+Тип события в «полиглотном» топике (несколько типов в одном) — заголовок
+`x-event-type`; key всегда `orderId` -> все события одного заказа в одной
+партиции -> порядок шагов saga сохраняется (внутри партиции — FIFO).
+
+### Идемпотентность (этап 6, применённая к saga)
+
+- **order-service**: `processed_saga_events` (PK eventId) — маркер на
+  `InventoryReserved` / `InventoryFailed` / `PaymentRefunded` в той же
+  транзакции, что и смена статуса. Дубли событий — no-op.
+- **payment-service**: `processed_order_events` — маркер и на `OrderCreated`,
+  и на `OrderCancelled` (одна таблица, unique event_id).
+- **inventory-service**: запись `reservations` (PK orderId) — дубль
+  `PaymentCompleted` не создаёт второго резерва и не публикует второе
+  событие.
+
+### Как здесь устроена защита от бесконечных retry
+
+Механика та же, что в этапах 5-7, но теперь она защищает **каждый шаг saga**:
+
+1. **Bounded retry в памяти.** Listener пробует обработать событие ещё
+   `app.mq.retry.max-retries` раз с exponential backoff
+   (`backoff-base * 2^attempt`). Это **конечное** число попыток.
+2. **DLT — конечная точка.** После исчерпания retry сообщение уходит в
+   dead-letter topic (`*.events.dlt`) с заголовками `x-dl-source-topic` и
+   `x-dl-reason`; оригинал ack'ится. Цикла «retry -> сбой -> retry» больше
+   нет: либо успех, либо DLT.
+3. **Не retry-аемое — сразу DLT.** `NonRetryableException` (бизнес-отказ)
+   и poison-записи (нечитаемый JSON) не гоняются по retry — сразу DLT.
+4. **DLT не подтверждена — оригинал НЕ ack'ится.** Если саму запись в DLT
+   не удалось опубликовать, оригинал возвращается брокеру (redelivery) —
+   данные не теряются, но и зацикливания нет: каждая попытка либо доходит
+   до DLT, либо откладывается до восстановления брокера.
+5. **Сбой БД в шаге saga — тоже transient.** `DataAccessException` (включая
+   `OptimisticLockException` от гонки за остаток товара) откатывает
+   транзакцию целиком (резерв/статус/маркер — вместе) и идёт в тот же
+   bounded retry. После DLT saga-шаг ждёт ручного вмешательства (это
+   осознанный компромисс: «бесконечное повторение» — именно то, что мы
+   исключаем).
+
+### Что изменилось в коде (по модулям)
+
+**`common`**:
+- `OrderCreatedEvent`, `PaymentCompletedEvent`, `InventoryReservedEvent`
+  расширены: `productId` + `quantity` (инвентори теперь знает, ЧТО
+  резервировать — в Kafka-сценарии оплата предшествует резерву);
+- новые события: `PaymentRefundedEvent`, `OrderFailedEvent`;
+- новый общий `PaymentStatus` (PENDING/COMPLETED/FAILED/REFUNDED);
+- `KafkaConstants`: топик `inventory.events` + `inventory.events.dlt`,
+  consumer groups, заголовок `x-event-type`, типы событий, DL-заголовки;
+- `RabbitConstants`: routing key'и `order.failed` / `payment.refunded`
+  (Rabbit-транспорт тоже знает новые события; saga живёт в Kafka).
+
+**`order-service`**:
+- `Order`/`OrderStatus`: поля `productId`, `quantity`; статусы
+  `CANCELLING`, `CANCELLED`, `CONFIRMED`, `FAILED`;
+  `markConfirmed()`, `markCancelling()`, `markFailed()`;
+- `OrderService`: `handleInventoryReserved` (PAID -> CONFIRMED),
+  `handleInventoryFailed` (PAID -> CANCELLING + `OrderCancelled`;
+  CREATED -> FAILED + `OrderFailed`), `handlePaymentRefunded`
+  (CANCELLING -> CANCELLED) — всё через маркер `ProcessedSagaEvent`;
+- `ProcessedSagaEvent` + `processed_saga_events` (миграция `V5`) —
+  идемпотентность saga-событий;
+- Kafka: `KafkaPaymentsEventsListener` (PaymentCompleted + PaymentRefunded
+  с `payments.events`) и `KafkaInventoryEventsListener`
+  (InventoryReserved + InventoryFailed с `inventory.events`) — dispatch
+  по `x-event-type`, bounded retry, DLT;
+- outbox: новые типы `ORDER_CANCELLED`/`ORDER_FAILED` (компенсация
+  публикуется через outbox, как и всё в order-service — этап 7).
+
+**`payment-service`**:
+- `Payment.refund()`: `COMPLETED -> REFUNDED`;
+- `handleOrderCancelled` — компенсирующее действие (возврат): маркер
+  eventId + refund в одной транзакции; платёж уже REFUNDED/PENDING/FAILED
+  или его нет — idempotent skip (null, без повторного возврата);
+- `KafkaOrdersEventsListener`: dispatch по `x-event-type`
+  (`OrderCreated` + `OrderCancelled`) — один consumer на `orders.events`;
+- `KafkaPaymentEventPublisher`: `publishPaymentRefunded` (+ заголовок
+  `x-event-type` у всех событий).
+
+**`inventory-service`**:
+- `InventoryItem` (`product_id`, `available_quantity`, `reserved_quantity`,
+  `@Version`) + `InventoryItemRepository` + миграция `V2` (seed:
+  `product-1` / `product-2`);
+- `Reservation`: `productId`, `quantity`, `failureReason`; статусы
+  `RESERVED` / `RELEASED` / `FAILED`; `release()`;
+- `InventoryService.processPaymentCompleted(orderId, productId, quantity,
+  correlationId)` — резерв конкретного товара: успех
+  (`InventoryReserved`) или провал (`InventoryFailed` + `failureReason`);
+  публикация события — в той же транзакции, что и резерв (сбой публикации
+  откатывает резерв);
+- Kafka: `KafkaConfig`, `KafkaPaymentsEventsListener` (consumes
+  `payments.events`, group `inventory-group`, bounded retry + DLT),
+  `KafkaInventoryEventPublisher` (публикует в `inventory.events`),
+  `KafkaDeadLetterListener` (`payments.events.dlt`);
+- `application.yml`: профиль `kafka` (как у order/payment).
+
+### Тесты этапа 8
+
+- **Unit, order-service** (`OrderServiceTest`, +11): `InventoryReserved`
+  -> CONFIRMED (и только из PAID); `InventoryFailed` из PAID -> CANCELLING +
+  `OrderCancelled`; из CREATED -> FAILED + `OrderFailed`; дубли
+  `InventoryFailed`/`PaymentRefunded` — без повторной компенсации;
+  `PaymentRefunded` -> CANCELLED (и только из CANCELLING).
+- **Unit, payment-service** (`PaymentServiceTest`, +6): возврат
+  COMPLETED -> REFUNDED; нет платежа / платёж не COMPLETED — no-op;
+  дубликат `OrderCancelled` — без второго возврата; сбой до/после маркера —
+  transient (компенсация не теряется, повторная доставка доводит до конца).
+- **Unit, inventory-service** (`InventoryServiceTest`, +12;
+  `KafkaPaymentsEventsListenerTest`, +6): резерв товара (успех, нет остатка,
+  неизвестный товар, симулятор «нет товара», дубль — no-op, release);
+  listener: bounded retry -> DLT (ровно max-retries, бесконечного цикла
+  нет), poison -> сразу DLT, non-retryable -> сразу DLT, DLT упала ->
+  оригинал не ack'ится, `PaymentRefunded` — не для инвентори (ack).
+- **E2E, order-service** (`SagaIntegrationTest`, Testcontainers: 3 БД +
+  Kafka, три сервиса в одной JVM; пропускается без Docker):
+  1. happy path: `POST /api/orders` -> `CONFIRMED`, платёж `COMPLETED`,
+     резерв `RESERVED`, товар реально списан из `inventory_items`;
+  2. компенсация: симулятор «нет товара» -> `CANCELLED`, платёж
+     `REFUNDED`, резерв `FAILED`;
+  3. все saga-события одного orderId — в одной партиции (порядок saga).
+- **Регрессия**: `KafkaIntegrationTest` (этап 5) и `OutboxIntegrationTest`
+  (этап 7) — без изменений, зелёные.
+
+### Проверка руками (Kafka-режим)
+
+```bash
+# 1. Инфраструктура: PostgreSQL + Kafka (см. «Запуск», Kafka-версия этапа 5)
+#    + теперь и inventory-service (третий терминал):
+docker compose up -d db kafka
+mvn spring-boot:run -pl payment-service -Dspring-boot.run.profiles=kafka
+mvn spring-boot:run -pl inventory-service -Dspring-boot.run.profiles=kafka
+mvn spring-boot:run -pl order-service   -Dspring-boot.run.profiles=kafka
+
+# 2. Успешная saga: заказ на 2 шт. product-1
+curl -s -X POST http://localhost:8081/api/orders \
+  -H 'Content-Type: application/json' \
+  -d '{"customerId":"c-1","amount":199.00,"productId":"product-1","quantity":2}'
+# через 1-2 с:
+curl -s http://localhost:8081/api/orders/<orderId>   # status: CONFIRMED
+# платёж COMPLETED (paymentdb), резерв RESERVED (inventorydb):
+psql paymentdb  -c "SELECT status FROM payments WHERE order_id='<orderId>';"
+psql inventorydb -c "SELECT status, product_id, quantity FROM reservations WHERE order_id='<orderId>';"
+psql inventorydb -c "SELECT product_id, available_quantity, reserved_quantity FROM inventory_items;"
+#   product-1 | 98 | 2   (было 100 | 0)
+
+# 3. Компенсация: «склад» отказывает
+curl -s -X POST http://localhost:8083/internal/simulator/out-of-stock
+curl -s -X POST http://localhost:8081/api/orders \
+  -H 'Content-Type: application/json' \
+  -d '{"customerId":"c-2","amount":50.00,"productId":"product-2","quantity":1}'
+# через 1-3 с:
+curl -s http://localhost:8081/api/orders/<orderId2>  # status: CANCELLED
+#   платёж REFUNDED, резерв FAILED (failure_reason: out of stock)
+curl -s -X DELETE http://localhost:8083/internal/simulator/out-of-stock
+
+# 4. События в топиках (kafka-console-consumer):
+#   orders.events    : OrderCreated, OrderCancelled / OrderFailed
+#   payments.events  : PaymentCompleted, PaymentRefunded
+#   inventory.events : InventoryReserved / InventoryFailed
+#   все события одного orderId — с одним key (порядок внутри партиции)
+```
+
+### Ограничения этапа 8 (осознанно НЕ сделано — будет позже)
+
+- **Нет retry из DLT.** Попадание в DLT — конец автоматизации; «оживить»
+  сообщение нужно вручную (переслав в исходный топик). Автовозврат из DLT —
+  следующая ступень надёжности (и источник зацикливаний, если не
+  ограничить).
+- **Компенсация inventory не нужна в этом сценарии.** Товар резервируется
+  ПОСЛЕ оплаты, поэтому при `InventoryFailed` откатывать в инвентори
+  нечего (не зарезервировали — не освобождаем). Состояние `RELEASED` и
+  `release()` есть в модели (и в тестах) для полноты жизненного цикла
+  резерва.
+- **Saga-состояние в order-service — только статус заказа.** Отдельная
+  saga-таблица (шаги, таймауты, «saga-менеджер») не введена: для этого
+  сценария статус + маркеры eventId достаточны, а «менеджерами» служат
+  сами события. Для длинных/многошаговых sag это был бы следующий шаг.
+- **Таймаута «застрявшей» saga нет.** Если PaymentCompleted потерялся
+  (DLT), заказ висит в CREATED без автотаймаута на FAILED. Детектор
+  застревших заказов (скан по возрасту) — вместе с наблюдаемостью (этап 9).
+- **Rabbit-транспорт не прогоняет полную saga.** Новые события
+  (`PaymentRefunded`, `OrderFailed`) добавлены в routing Rabbit-транспорт
+  (routing key'и), но сценарий saga спроектирован и проверен на Kafka —
+  основном транспорте проекта с этапа 5.
+- **notification/audit не знают о CONFIRMED/CANCELLED** — они слушают
+  события этапа 4; подписка на новые saga-состояния — вместе с
+  наблюдаемостью.
+
+### Критерии завершения этапа 8
+
+- [x] `InventoryItem` (productId, availableQuantity, reservedQuantity) +
+      миграция `V2` (seed: product-1/product-2); расширенная
+      `Reservation` (productId, quantity, FAILED + failureReason).
+- [x] Успешный сценарий: `OrderCreated` -> платёж `PaymentCompleted` ->
+      резерв `InventoryReserved` -> заказ `CONFIRMED` (E2E + unit).
+- [x] Сбой сценария: `InventoryFailed` -> компенсация -> `PaymentRefunded`
+      -> заказ `CANCELLED` (E2E + unit); сбой до оплаты -> `FAILED`.
+- [x] Все 7 событий (`OrderCreated`, `PaymentCompleted`,
+      `InventoryReserved`, `InventoryFailed`, `PaymentRefunded`,
+      `OrderCancelled`, `OrderFailed`) в `common` с JSON-контрактом.
+- [x] key=orderId: все события одного заказа в одной партиции (E2E).
+- [x] Идемпотентность: дубли `InventoryFailed` не запускают вторую
+      компенсацию; дубли `PaymentRefunded` — без побочных эффектов;
+      дубли `OrderCancelled` — без второго возврата; дубли резерва — no-op.
+- [x] Сбой компенсации не теряет её (маркер + refund в одной транзакции;
+      fault points REFUND_BEFORE/AFTER_MARKER покрыты тестами).
+- [x] Нет бесконечных retry: bounded retry в памяти (max-retries +
+      backoff) -> DLT; non-retryable/poison — сразу DLT; DLT не
+      подтверждена -> оригинал не ack'ится (unit: ровно 3 попытки, DLT, ack).
+- [x] Регрессия этапов 5-7 зелёная; Docker-тесты корректно пропускаются
+      без Docker-демона.
+- [x] README: что такое saga, orchestration vs choreography (и почему
+      choreography), компенсация, saga != распределённая транзакция,
+      состояния, защита от бесконечных retry, проверка руками.
+
+---
+
+## Этап 8B: конкурентная обработка и идемпотентность saga
+
+Этап 8 (saga) показал, что **логика** saga верна. Этап 8B отвечает на
+вопрос: что происходит, когда одни и те же события приходят **не по
+одному, а параллельно** (Kafka at-least-once + рестарт consumer'а + два
+инстанса + redelivery после временных сбоев). Цель: любое совпадение —
+дубликаты, гонки, параллельная обработка — **не создаёт второго платежа,
+второго резерва, второй компенсации и не ломает состояние**.
+
+### Четыре разных явления (не путать)
+
+В «дублях» событий обычно смешивают четыре разных вещи. Для каждого —
+своя защита:
+
+| Явление | Что это | Пример из проекта | Защита |
+|---|---|---|---|
+| **Duplicate event** | Одна и та же Kafka-запись (один `eventId`) доставляется **больше одного раза** — redelivery после падения consumer'а до ack, повтор после временного сбоя | Consumer упал между обработкой и commit offset — брокер доставит ту же запись снова | **Маркер `eventId`** (PK/unique) в той же транзакции, что и бизнес-операция: вторая доставка — no-op |
+| **Duplicate business operation** | **Разные** `eventId`, но одна и та же бизнес-операция: «оплатить заказ X», «зарезервировать товар Y для заказа X» | Заказ X повторно отправил `OrderCreated` с новым eventId (например, оператор повторил действие); два разных события просят резерв на один `orderId+productId` | **Бизнес-ключ + unique-ограничение**: `payments.order_id` UNIQUE, unique(order_id, product_id) на reservations + guard по статусу (платёж уже COMPLETED / резерв уже есть) |
+| **Race condition** | Две (или более) транзакции **одновременно** читают состояние, оба читают «старое» значение, и оба принимают решение на его основе | Два consumer'а одновременно увидели «заказа/платежа/резерва ещё нет» и оба пытаются создать запись | **Unique-ограничение разрешает гонку**: записи сериализуются на уровне БД, ровно один победитель, проигравший получает unique_violation -> откат -> no-op (redelivery станет no-op по маркеру/бизнес-ключу) |
+| **Concurrent duplicate processing** | Комбинация: дубликаты **и** параллельно — одна и та же eventId обрабатывается несколькими потоками/инстансами **одновременно** | Инстансы A и B читают один и тот же topic (разные consumer group) и одновременно получают одну и ту же запись `PaymentCompleted` | Маркер eventId + unique(event_id): гонка разрешается **до** бизнес-операции (шлюз вызывается один раз, резерв один, событие одно); плюс unique по бизнес-ключу как второй рубеж |
+
+Ключевое: **проверка в коде («нет записи — значит, можно создать») — это
+оптимизация/быстрый путь, а не гарантия.** Гарантию даёт
+unique-ограничение (см. ниже, «Почему проверки без транзакции не
+работают»).
+
+### Три уровня идемпотентности (как в этапе 6, применённые ко всем consumer'ам)
+
+Каждый consumer saga-событий защищён в три уровня:
+
+1. **Consumer-маркер (технический)** — таблица маркеров eventId,
+   вставка в **той же транзакции**, что и бизнес-операция:
+   - order-service: `processed_payment_events` (PaymentCompleted, этап 6),
+     `processed_saga_events` (InventoryReserved / InventoryFailed /
+     PaymentRefunded, этап 8);
+   - payment-service: `processed_order_events` (OrderCreated /
+     OrderCancelled, этап 6);
+   - inventory-service: `processed_events` (PaymentCompleted /
+     OrderCreated, **добавлено в 8B**).
+   `eventId` — PRIMARY KEY: redelivery одной и той же eventId не
+   перерабатывается; конкурентная гонка двух доставок разрешается
+   unique-ограничением (проигравший — no-op, без второго платежа/резерва/события).
+2. **Бизнес-ключ (бизнес-уровень)** — «одна бизнес-операция на сущность»:
+
+   | Сущность | Бизнес-ключ | Ограничение в БД |
+   |---|---|---|
+   | Платёж (Payment) | `orderId` | `payments.order_id` UNIQUE |
+   | Резерв (Reservation) | `orderId + productId` | unique-индекс `ux_reservations_order_product` (migration V3 inventory) |
+   | Компенсация (возврат) | `orderId` | маркер eventId OrderCancelled + guard по статусу (COMPLETED -> REFUNDED один раз) + `payments.order_id` UNIQUE |
+
+   Событие с **новым** eventId на тот же бизнес-ключ не создаёт второй
+   записи: либо уже есть запись (no-op), либо concurrent-победитель
+   (unique_violation -> откат).
+3. **Unique-ограничения в PostgreSQL** — сами PK/UNIQUE-индексы:
+   последний рубеж, который **физически не позволяет** двум записям
+   «пересечься». Проверки в коде могут устареть (баг, рефакторинг,
+   конкурентное чтение) — ограничение нет.
+
+Порядок важности: сначала маркер eventId (дёшево и до вызова
+платёжного шлюза), затем бизнес-проверка, затем — сама запись, которую
+«страхует» unique-ограничение. `flush()` после вставки маркера/платежа
+обязателен: eventId — назначаемый `@Id`, без явного flush Hibernate
+выполнил бы INSERT только на commit, и unique-конфликт всплыл бы уже
+после метода, а не внутри (см. Javadoc `PaymentService.processOrderCreated`).
+
+### Почему «проверка в коде» без unique-ограничения не работает
+
+Классическая ошибка: «я же проверяю `existsBy...` перед `save`». Это
+**TOCTOU** (time-of-check to time-of-use) — между проверкой и записью
+состояние может измениться. Два consumer'а, один и тот же заказ:
+
+```
+Время  ->
+
+consumer A:  Чтение: «платежа нет»        | Проверка ОК |
+consumer B:         Чтение: «платежа нет» | Проверка ОК |
+consumer A:                                        | save(payment)  -> УСПЕХ
+consumer B:                                        | save(payment)  -> УСПЕХ (!!!)
+
+Итог: ДВА платежа на один заказ. Проверки оба прошли честно —
+они прочитали состояние ДО записи конкурента.
+```
+
+Почему «просто» unique-ограничение это чинит, а «просто» проверка — нет:
+
+- **Проверка в коде читает закоммиченное состояние.** Пока consumer B
+  читает, запись A ещё не закоммичена (она внутри транзакции A) — B её
+  не видит. Проверка B проходит. Оба пишут. Без ограничения БД не
+  может ничего сделать.
+- **Unique-ограничение проверяет на момент ЗАПИСИ и сериализует
+  конфликтующие INSERT/UPDATE на уровне БД.** INSERT B блокируется,
+  ждёт commit A, видит дубль и падает unique_violation. Rовно один
+  победитель — независимо от того, что «думали» проверки в коде.
+
+А «проверка в той же транзакции, что и запись» **тоже недостаточна**
+без ограничения: каждая транзакция проверяет состояние только на момент
+своего чтения, а незакоммиченную запись другой не видит — и обе пишут —
+транзакционность гарантирует атомарность ОДНОЙ транзакции, но не
+«атомарность» двух независимых.
+
+Вывод (механика этапов 6/8B, в одном предложении): **проверка в коде —
+быстрый путь и читаемый лог; unique-ограничение — гарантия; маркер
+eventId в той же транзакции — связывает их вместе и делает повторную
+доставку idempotent no-op.**
+
+### Optimistic locking (`@Version`) — где и зачем
+
+Гонки бывают не только «создать запись дважды», но и «прочитать строку,
+изменить, записать» (read-modify-write). Здесь unique-ограничение не
+поможет (строка одна, запись легитимная) — помогает **оптимистичный
+лок** (`@Version`):
+
+- `orders.version` (миграция V6) — смена статуса заказа (PAID /
+  CONFIRMED / CANCELLING / CANCELLED); `payments.version` (V3) —
+  смена статуса платежа; `inventory_items.version` — движение остатка
+  (`available -= q, reserved += q`).
+- Механика: Hibernate делает `UPDATE ... WHERE id=? AND version=N`.
+  Если конкурентная транзакция успела закоммитить своё изменение
+  (version стал N+1) — UPDATE затронул **0 строк** ->
+  `OptimisticLockException` -> откат -> listener повторит доставку ->
+  повтор станет no-op по маркеру/бизнес-ключу/статусу.
+- Цена: редкий «проигрыш гонки» (extra redelivery) вместо блокировок;
+  для нагрузки учебной saga это правильный выбор.
+- **Почему `@Version` НЕ нужен на `reservations`**: строка резерва
+  создаётся один раз (RESERVED/FAILED) и не переписывается —
+  read-modify-write гонки на ней нет; защита — unique(order_id,
+  product_id) + маркер eventId. (Перевод в RELEASED — ручной,
+  не событийный.)
+
+### Что изменилось в коде (8B)
+
+- **common** — без изменений (события уже несут `eventId`).
+- **order-service**
+  - миграция `V6__stage8b_concurrency.sql`: `orders.version` + CHECK
+    по статусам;
+  - `@Version` на `Order`; `Order.readCopy(...)` для конкурентных
+    unit-тестов (каждый «consumer» читает свою копию строки);
+  - конкурентные unit-тесты в `OrderServiceTest` (ниже).
+- **payment-service**
+  - миграция `V3__stage8b_concurrency.sql`: `payments.version` + CHECK
+    по статусам (бизнес-ключ `payments.order_id` UNIQUE — с этапа 5);
+  - `@Version` на `Payment`;
+  - `KafkaOrdersEventsListener`: consumer group теперь настраивается
+    свойством `app.kafka.payments-consumer-group` (по умолчанию
+    `payments-group`) — E2E-тест конкурентности запускает второй
+    инстанс с другой группой (параллельные поставки одной записи);
+  - конкурентные unit-тесты в `PaymentServiceTest` + новый E2E
+    `PaymentConcurrencyIntegrationTest` (два инстанса, реальный Kafka).
+- **inventory-service** (8B дораскрыл защиту до полного паритета с
+  этапами 6/8):
+  - миграция `V3__reservation_business_key.sql`: частичный
+    unique-индекс `ux_reservations_order_product` на
+    (order_id, product_id);
+  - миграция `V4__processed_events.sql` + `ProcessedEvent` +
+    `ProcessedEventRepository`: **маркер eventId** (ранее у inventory
+    была только бизнес-защита по записи reservations);
+  - `InventoryService.processAndPublish`: маркер eventId -> бизнес-
+    проверка -> резерв/остаток + публикация — всё в одной транзакции;
+  - `ConsumerFaultSimulator` (BEFORE_MARKER / AFTER_MARKER) + хуки
+    `/internal/simulator/fault/{point}` — сбой между проверкой и
+    записью детерминированно;
+  - `@Version` на `InventoryItem` (гонка за остаток);
+  - конкурентные unit-тесты в `InventoryServiceTest` (маркер-гонка,
+    бизнес-ключ-гонка, fault points).
+- **E2E** (Testcontainers, без Docker пропускаются): `SagaIntegrationTest`
+  (тесты 4–5: replay PaymentCompleted + бизнес-дубликат; replay
+  PaymentRefunded) и `PaymentConcurrencyIntegrationTest` (два
+  инстанса payment-service: два одинаковых OrderCreated -> ровно один
+  платёж; два одинаковых OrderCancelled -> ровно один возврат).
+
+### Тесты этапа 8B (требование -> тесты)
+
+| Требование | Unit-тесты | E2E-тесты (Docker) |
+|---|---|---|
+| Два одинаковых события **параллельно** (concurrent duplicate) | `OrderServiceTest.handlePaymentCompleted/handleInventoryReserved/handleInventoryFailed/handlePaymentRefunded_twoConcurrentDuplicates_*`; `PaymentServiceTest.processOrderCreated/handleOrderCancelled_twoConcurrentDuplicates_*`; `InventoryServiceTest.paymentCompleted_twoConcurrentDuplicates_sameEventId_*` | `PaymentConcurrencyIntegrationTest.twoIdenticalOrderCreatedEvents_*` (4 параллельные попытки: 2 записи x 2 инстанса) |
+| Ровно **один** платёж | `PaymentServiceTest.processOrderCreated_twoConcurrentDuplicates_exactlyOnePayment` (1 платёж, 1 PaymentCompleted, 1 маркер) | `PaymentConcurrencyIntegrationTest` (count payments = 1, COMPLETED; count PaymentCompleted = 1; DLT = 0) |
+| Ровно **один** резерв | `InventoryServiceTest.paymentCompleted_twoConcurrentDuplicates_sameEventId_exactlyOneReservation` и `..._sameBusinessKey_exactlyOneReservation` (1 резерв, 1 InventoryReserved) | `SagaIntegrationTest` (сaga happy path: RESERVED, остаток списан один раз) |
+| Ровно **одна** компенсация | `OrderServiceTest.handleInventoryFailed_twoConcurrentDuplicates_exactlyOneCompensation`; `PaymentServiceTest.handleOrderCancelled_twoConcurrentDuplicates_exactlyOneRefund` | `PaymentConcurrencyIntegrationTest.twoIdenticalOrderCancelledEvents_*` (REFUNDED, count PaymentRefunded = 1, DLT = 0); `SagaIntegrationTest.sagaCompensation_*` |
+| Повторный **PaymentRefunded** не дублирует возврат | `OrderServiceTest.handlePaymentRefunded_duplicateEventId_shouldHaveNoSideEffects`, `handlePaymentRefunded_twoConcurrentDuplicates_orderCancelledOnce`; `PaymentServiceTest.handleOrderCancelled_duplicateEventId_shouldNotRefundTwice` | `SagaIntegrationTest.sagaCompensation_replayedPaymentRefunded_noSecondCompensation` (та же запись повторно: CANCELLED, ровно один OrderCancelled) |
+| Concurrent duplicate **не ломает состояние** | Все `*_twoConcurrentDuplicates_*` + `handleInventoryFailed_crashBetweenCheckAndMarkerWrite_redeliveryProcessedOnce` (состояние после гонки + redelivery — то же, что и после одной обработки) | `SagaIntegrationTest.sagaHappyPath_replayedAndBusinessDuplicatePaymentCompleted_noSideEffects` (CONFIRMED, ровно один OrderPaid, платёж COMPLETED) |
+| Сбой **между проверкой и записью** не ломает идемпотентность | Fault points в трёх сервисах: `..._faultBeforeMarker_...` / `..._faultAfterMarker_...` (order: PaymentCompleted; payment: OrderCreated/OrderCancelled; inventory: PaymentCompleted) — transient -> откат всей транзакции (ни маркера, ни операции) -> one-shot redelivery проходит; плюс `paymentCompleted_uniqueViolationBetweenCheckAndWrite_redeliveryIsNoOp` (TOCTOU: чтение до коммита конкурента, unique ловит, redelivery — no-op) | — (E2E-сбой потребует оркестрации контейнеров; покрывается unit детерминированно) |
+
+Запуск (общий раздел — «Тесты»;
+8B-набор):
+
+```bash
+mvn test                                # все модули (unit всегда, E2E — при Docker)
+mvn -pl inventory-service test          # 24 unit (конкурентность 8B: маркер/бизнес-ключ/fault)
+mvn -pl payment-service test            # unit + PaymentConcurrencyIntegrationTest (Docker)
+mvn -pl order-service test              # unit + SagaIntegrationTest, тесты 4–5 (Docker)
+# без Docker-демона E2E-тесты пропускаются, unit исполняются — сборка зелёная
+```
+
+### Проверка руками (как создать дубликаты)
+
+```bash
+# 1. Инфраструктура + 4 сервиса (Kafka-режим), как в «Этап 8», «Проверка руками».
+#
+# 2. Дубликат события (та же eventId): отправить ту же запись ДВАЖДЫ.
+#    Возьмите JSON PaymentCompleted из лога order-service или из топика:
+#    ./infra/kafka/kafka-view.sh list payments.events
+#    и отправьте его второй раз (та же key, те же заголовки):
+#    ./infra/kafka/kafka-view.sh send payments.events <orderId> '<JSON PaymentCompleted>'
+#    -> лог order-service: DUPLICATE PaymentCompleted ... already processed — skipping
+#    -> OrderPaid в orders.events — всё ещё ровно ОДИН, статус заказа не изменился.
+#
+# 3. Duplicate business operation: то же самое, но с НОВЫМ eventId в JSON
+#    (замените поле eventId на случайный UUID).
+#    -> business-защита: статус уже CONFIRMED, не CREATED — ignoring, OrderPaid не публикуется.
+#
+# 4. Sбой между проверкой и записью (one-shot):
+#    curl -X POST http://localhost:8082/internal/simulator/fault/before-marker
+#    curl -X POST http://localhost:8082/internal/simulator/fault/after-marker  # либо это
+#    и затем событие (п. 2): первая попытка упадёт (transient -> retry в памяти),
+#    вторая — пройдёт. Состояние — как будто сбоя не было.
+```
+
+### Ограничения этапа 8B (осознанно НЕ сделано)
+
+- **Kafka idempotent producer / transactional producer** не включены:
+  дедупликация — на уровне consumer'ов (маркер eventId), producer'ы
+  просто публикуют (at-least-once по цепочке — осознанный выбор этапа 5).
+- **Нет распределённых блокировок** (Redis/Zookeeper): все гонки
+  разрешаются на уровне одной PostgreSQL (unique-ограничения + @Version) —
+  этого достаточно, пока у каждого сервиса одна БД и saga-состояния
+  живут в ней.
+- `reservations` без `@Version` (write-once строка; см. выше).
+- notification/audit — fire-and-forget слушатели (этап 4), их идемпотентность
+  не требуется по ТЗ (уведомление/аудит-запись не меняют saga-состояния).
+- E2E «сбой между проверкой и записью» покрывается unit-тестами с fault
+  points (детерминированно); оркестрация «убить контейнер в момент X» —
+  за рамками учебного проекта.
+
+### Критерии завершения этапа 8B
+
+- [x] Все consumer saga-событий идемпотентны в три уровня: маркер
+      eventId (processed_* в одной транзакции с операцией) + бизнес-ключ
+      + unique-ограничение в PostgreSQL (inventory получил маркер —
+      паритет с order/payment).
+- [x] Бизнес-ключи: Payment — `orderId` (UNIQUE); Reservation —
+      `orderId + productId` (unique-индекс V3); компенсация — eventId
+      OrderCancelled + guard по статусу + `payments.order_id` UNIQUE.
+- [x] Optimistic locking: `@Version` + `version`-колонки на orders /
+      payments / inventory_items; объяснено, почему не на reservations.
+- [x] Unit-тесты: два одинаковых события параллельно (concurrent
+      duplicate) во всех трёх сервисах; ровно один платёж / резерв /
+      компенсация; повторный PaymentRefunded — без второго возврата;
+      concurrent duplicate не ломает состояние; сбой между проверкой и
+      записью (fault points) не ломает идемпотентность.
+- [x] E2E (Testcontainers): два инстанса payment-service с разными
+      consumer group'ами — два одинаковых OrderCreated -> ровно один
+      платёж и один PaymentCompleted; два одинаковых OrderCancelled ->
+      ровно один возврат и один PaymentRefunded; DLT пуста. Replay
+      PaymentCompleted/PaymentRefunded в SagaIntegrationTest — без
+      побочных эффектов.
+- [x] README: четыре явления (duplicate event / duplicate business
+      operation / race condition / concurrent duplicate processing),
+      почему «проверка в коде» без unique-ограничения недостаточна
+      (TOCTOU), три уровня защиты, optimistic locking.
+- [x] Регрессия этапов 5-8 зелёная; без Docker-демона E2E-тесты
+      корректно пропускаются.

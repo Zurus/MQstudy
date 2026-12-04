@@ -36,8 +36,9 @@ import java.util.Map;
  * <ul>
  *   <li>{@code orders.events} (3 партиции, key=orderId),</li>
  *   <li>{@code payments.events} (3 партиции, key=orderId),</li>
- *   <li>DLT: {@code orders.events.dlt}, {@code payments.events.dlt}
- *       (1 партиция).</li>
+ *   <li>этап 8: {@code inventory.events} (3 партиции, key=orderId),</li>
+ *   <li>DLT: {@code orders.events.dlt}, {@code payments.events.dlt},
+ *       этап 8: {@code inventory.events.dlt} (1 партиция).</li>
  * </ul>
  * payment-service KafkaAdmin НЕ включает — не создаёт топики сам.
  *
@@ -91,6 +92,18 @@ public class KafkaConfig {
     @Bean
     public NewTopic paymentsEventsDltTopic() {
         return new NewTopic(KafkaConstants.PAYMENTS_EVENTS_DLT, 1, REPLICATION);
+    }
+
+    /** Этап 8: топик событий инвентаря (producer — inventory-service). */
+    @Bean
+    public NewTopic inventoryEventsTopic() {
+        return new NewTopic(KafkaConstants.INVENTORY_EVENTS_TOPIC, EVENTS_PARTITIONS, REPLICATION);
+    }
+
+    /** Этап 8: DLT топика событий инвентаря (1 партиция). */
+    @Bean
+    public NewTopic inventoryEventsDltTopic() {
+        return new NewTopic(KafkaConstants.INVENTORY_EVENTS_DLT, 1, REPLICATION);
     }
 
     @Bean

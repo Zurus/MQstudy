@@ -1,28 +1,41 @@
 package com.example.mq.common;
 
 /**
- * Имена Kafka-объектов (этап 5) — единый источник правды для
- * order-service и payment-service.
+ * Имена Kafka-объектов (этап 5, расширено в этапе 8) — единый источник
+ * правды для order-service, payment-service и inventory-service.
  *
- * <p>Схема потока (ключ сообщения — всегда {@code orderId}):
+ * <p>Схема потока (ключ сообщения — ВСЕГДА {@code orderId}; тип события —
+ * заголовок {@link #EVENT_TYPE_HEADER}):
  * <pre>
- *   order-service --OrderCreated(key=orderId)--> topic orders.events
+ *   order-service --OrderCreated (key=orderId)-->   orders.events
  *       (consumer group: payments-group)
- *   payment-service --PaymentCompleted(key=orderId)--> topic payments.events
- *       (consumer group: orders-group)
+ *   payment-service --PaymentCompleted (key=orderId)--> payments.events
+ *       (consumer groups: orders-group, inventory-group)
+ *   order-service --OrderCancelled (key=orderId)--> orders.events
+ *       (consumer group: payments-group — компенсация, этап 8)
+ *   inventory-service --InventoryReserved/InventoryFailed (key=orderId)-->
+ *       inventory.events
+ *       (consumer group: orders-inventory-group — этап 8)
+ *   payment-service --PaymentRefunded (key=orderId)--> payments.events
+ *       (consumer group: orders-group — завершение компенсации, этап 8)
  * </pre>
  *
  * <p>Dead-letter topics (DLT): сообщения, которые consumer не смог
  * обработать (retry исчерпаны / non-retryable / poison). Ключ
  * сохраняется, в заголовках — источник и причина (см. DL_*_HEADER).
+ * DLT — конечная точка: сообщения туда не возвращаются (нет бесконечного
+ * retry, этап 8).
  */
 public final class KafkaConstants {
 
-    /** Доменный поток: OrderCreated (producer — order-service). */
+    /** Доменный поток событий заказа (producer — order-service). */
     public static final String ORDERS_EVENTS_TOPIC = "orders.events";
 
-    /** Доменный поток: PaymentCompleted (producer — payment-service). */
+    /** Доменный поток событий платежа (producer — payment-service). */
     public static final String PAYMENTS_EVENTS_TOPIC = "payments.events";
+
+    /** Доменный поток событий инвентаря (producer — inventory-service, этап 8). */
+    public static final String INVENTORY_EVENTS_TOPIC = "inventory.events";
 
     /** Dead-letter для orders.events (consumer — payment-service). */
     public static final String ORDERS_EVENTS_DLT = "orders.events.dlt";
@@ -30,11 +43,45 @@ public final class KafkaConstants {
     /** Dead-letter для payments.events (consumer — order-service). */
     public static final String PAYMENTS_EVENTS_DLT = "payments.events.dlt";
 
+    /** Dead-letter для inventory.events (consumer — order-service, этап 8). */
+    public static final String INVENTORY_EVENTS_DLT = "inventory.events.dlt";
+
     /** Consumer group payment-service для orders.events. */
     public static final String PAYMENTS_CONSUMER_GROUP = "payments-group";
 
     /** Consumer group order-service для payments.events. */
     public static final String ORDERS_CONSUMER_GROUP = "orders-group";
+
+    /** Consumer group inventory-service для payments.events (этап 8). */
+    public static final String INVENTORY_CONSUMER_GROUP = "inventory-group";
+
+    /** Consumer group order-service для inventory.events (этап 8). */
+    public static final String ORDERS_INVENTORY_CONSUMER_GROUP = "orders-inventory-group";
+
+    /** Consumer group (log-only) order-service для inventory.events.dlt (этап 8). */
+    public static final String INVENTORY_DLT_ORDER_GROUP = "orders-inventory-dlt-group";
+
+    /** Consumer group (log-only) inventory-service для payments.events.dlt (этап 8). */
+    public static final String PAYMENTS_DLT_INVENTORY_GROUP = "inventory-payments-dlt-group";
+
+    /**
+     * Заголовок с типом события (например {@value #EVENT_ORDER_CREATED}).
+     * Ставит каждый producer; по нему listener различает события
+     * «полиглотного» топика (в одном потоке живут несколько типов).
+     * Этап 8: с ним listener'ы dispatch'ат по типу, а не угадывают по телу.
+     */
+    public static final String EVENT_TYPE_HEADER = "x-event-type";
+
+    // ---------- типы событий (значения заголовка x-event-type) ----------
+
+    public static final String EVENT_ORDER_CREATED = "OrderCreated";
+    public static final String EVENT_ORDER_PAID = "OrderPaid";
+    public static final String EVENT_ORDER_CANCELLED = "OrderCancelled";
+    public static final String EVENT_ORDER_FAILED = "OrderFailed";
+    public static final String EVENT_PAYMENT_COMPLETED = "PaymentCompleted";
+    public static final String EVENT_PAYMENT_REFUNDED = "PaymentRefunded";
+    public static final String EVENT_INVENTORY_RESERVED = "InventoryReserved";
+    public static final String EVENT_INVENTORY_FAILED = "InventoryFailed";
 
     /** Заголовок DLT: из какого топика пришло мёртвое сообщение. */
     public static final String DL_SOURCE_TOPIC_HEADER = "x-dl-source-topic";

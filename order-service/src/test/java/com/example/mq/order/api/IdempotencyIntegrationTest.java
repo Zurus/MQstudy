@@ -450,7 +450,8 @@ class IdempotencyIntegrationTest {
 
     private OrderCreatedEvent newOrderCreated(String orderId) {
         return new OrderCreatedEvent(UUID.randomUUID(), UUID.fromString(orderId),
-                "cust-idemp", new BigDecimal("100.00"), Instant.now(), "corr-idemp");
+                "cust-idemp", new BigDecimal("100.00"), "product-1", 1,
+                Instant.now(), "corr-idemp");
     }
 
     private void send(String topic, String key, String value) throws Exception {

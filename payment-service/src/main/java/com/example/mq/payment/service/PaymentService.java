@@ -1,5 +1,6 @@
 package com.example.mq.payment.service;
 
+import com.example.mq.common.OrderCancelledEvent;
 import com.example.mq.common.OrderCreatedEvent;
 import com.example.mq.common.PaymentRequest;
 import com.example.mq.common.PaymentResponse;
@@ -171,6 +172,77 @@ public class PaymentService {
                 event.eventId(), event.orderId(), event.correlationId(),
                 result.getId(), result.getStatus());
         return result;
+    }
+
+    /**
+     * Этап 8 (saga): обработка события OrderCancelled — КОМПЕНСИРУЮЩЕЕ
+     * действие. Возврат средств: платёж COMPLETED -> REFUNDED.
+     *
+     * <p>Сценарий: order-service получил InventoryFailed, перевёл заказ
+     * в CANCELLING и опубликовал OrderCancelled. Мы возвращаем клиенту
+     * деньги, и listener публикует PaymentRefunded — order-service по
+     * нему переведёт заказ в CANCELLED (компенсация завершена).
+     *
+     * <p>Идемпотентность (этап 6, та же механика, та же таблица):
+     * <ul>
+     *   <li>маркер eventId (processed_order_events, unique event_id) в той
+     *       же транзакции, что и refund: дубликат OrderCancelled (redelivery)
+     *       НЕ возвращает деньги второй раз;</li>
+     *   <li>защита по статусу платежа: уже REFUNDED / PENDING / FAILED /
+     *       «платежа нет» — no-op (повторные события без побочных эффектов);</li>
+     *   <li>сбой (transient) откатывает транзакцию целиком: ни REFUNDED, ни
+     *       маркера — redelivery повторит компенсацию с нуля (не потеряна).</li>
+     * </ul>
+     *
+     * @return платёж с статусом REFUNDED (listener опубликует PaymentRefunded)
+     *         или null — возвращать нечего (idempotent skip / платежа нет).
+     */
+    @Transactional
+    public Payment handleOrderCancelled(OrderCancelledEvent event) {
+        if (processedOrderEvents.existsByEventId(event.eventId())) {
+            log.info("DUPLICATE OrderCancelled (eventId={}, orderId={}, correlationId={}): "
+                    + "refund already processed — skipping (no second refund)",
+                    event.eventId(), event.orderId(), event.correlationId());
+            return null;
+        }
+
+        faultSimulator.trip(ConsumerFaultSimulator.FaultPoint.REFUND_BEFORE_MARKER);
+        ProcessedOrderEvent marker = ProcessedOrderEvent.of(event.eventId(), event.orderId());
+        try {
+            processedOrderEvents.save(marker);
+            processedOrderEvents.flush();
+        } catch (DataIntegrityViolationException e) {
+            markRollbackOnly();
+            log.info("DUPLICATE OrderCancelled (eventId={}, orderId={}, correlationId={}): "
+                            + "concurrent duplicate lost the race on unique(event_id) — skipping",
+                    event.eventId(), event.orderId(), event.correlationId());
+            return null;
+        }
+        faultSimulator.trip(ConsumerFaultSimulator.FaultPoint.REFUND_AFTER_MARKER);
+
+        Payment payment = repository.findByOrderId(event.orderId()).orElse(null);
+        if (payment == null) {
+            // Отмена до оплаты (ручная, этап 4): платить нечего — no-op.
+            log.info("OrderCancelled (eventId={}, orderId={}, correlationId={}): no payment "
+                    + "exists — nothing to refund.",
+                    event.eventId(), event.orderId(), event.correlationId());
+            return null;
+        }
+        if (payment.getStatus() != PaymentStatus.COMPLETED) {
+            log.info("OrderCancelled (eventId={}, orderId={}, correlationId={}): payment {} "
+                            + "is {} — no refund needed (idempotent skip).",
+                    event.eventId(), event.orderId(), event.correlationId(),
+                    payment.getId(), payment.getStatus());
+            return null;
+        }
+
+        payment.refund();
+        Payment saved = repository.save(payment);
+        fillMarkerPaymentId(marker, saved);
+        log.info("OrderCancelled (eventId={}, orderId={}, correlationId={}): compensation — "
+                        + "payment {} COMPLETED -> REFUNDED.",
+                event.eventId(), event.orderId(), event.correlationId(), saved.getId());
+        return saved;
     }
 
     /**

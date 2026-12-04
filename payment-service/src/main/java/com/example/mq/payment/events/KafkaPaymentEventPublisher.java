@@ -3,6 +3,7 @@ package com.example.mq.payment.events;
 import com.example.mq.common.KafkaConstants;
 import com.example.mq.common.MqProperties;
 import com.example.mq.common.PaymentCompletedEvent;
+import com.example.mq.common.PaymentRefundedEvent;
 import com.example.mq.common.errors.EventPublishException;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -12,11 +13,16 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Component;
 
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Producer payment-service (этап 5, Kafka-путь): публикует
- * PaymentCompleted в topic {@code payments.events} с ключом orderId.
+ * Producer payment-service (этап 5, расширен в этапе 8): публикует события
+ * платежа в topic {@code payments.events} с ключом orderId.
+ *
+ * <p>Этап 8: каждое сообщение получает заголовок {@code x-event-type}
+ * (PaymentCompleted / PaymentRefunded) — consumer'ы (order-service,
+ * inventory-service) читают «полиглотный» топик и dispatch'ят по заголовку.
  *
  * <p>Ключ = orderId — все события одного заказа попадают в ОДНУ партицию
  * (murmur2(key) % N), и внутри партиции сохраняются FIFO: порядок событий
@@ -25,9 +31,10 @@ import java.util.concurrent.TimeUnit;
  * <p>Публикация считается успешной только после ответа брокера
  * ({@code acks=all}, {@code send().get(timeout)} — аналог publisher
  * confirms из RabbitMQ, этапа 3). Без ответа бросается
- * {@link EventPublishException} — и сообщение OrderCreated НЕ получит
- * ack (listener переправит его в retry/DLT). Защита от сценария
- * «платёж выполнен, а событие о нём потеряно» — та же, что в этапе 3.
+ * {@link EventPublishException} — и событие OrderCreated/OrderCancelled
+ * НЕ получит ack (listener переправит его в retry/DLT). Защита от
+ * сценария «операция выполнена, а событие о ней потеряно» — та же, что
+ * в этапе 3.
  */
 @Component
 @ConditionalOnProperty(prefix = "app.kafka", name = "enabled", havingValue = "true")
@@ -48,27 +55,45 @@ public class KafkaPaymentEventPublisher {
     }
 
     public void publishPaymentCompleted(PaymentCompletedEvent event) {
-        String key = event.orderId().toString();
+        publish(KafkaConstants.EVENT_PAYMENT_COMPLETED, event);
+    }
+
+    /** Этап 8: завершение компенсации — order-service переведёт заказ в CANCELLED. */
+    public void publishPaymentRefunded(PaymentRefundedEvent event) {
+        publish(KafkaConstants.EVENT_PAYMENT_REFUNDED, event);
+    }
+
+    private void publish(String type, Object event) {
+        String key;
         String json;
         try {
             json = objectMapper.writeValueAsString(event);
         } catch (JsonProcessingException e) {
             // Непредвиденная ситуация: record сериализуется всегда.
-            throw new EventPublishException("Cannot serialize PaymentCompleted "
-                    + event.eventId() + " to JSON: " + e.getMessage(), e);
+            throw new EventPublishException("Cannot serialize " + type + " to JSON: "
+                    + e.getMessage(), e);
         }
-        log.info("Publishing PaymentCompleted to Kafka {}: key={}, eventId={}, "
-                        + "paymentId={}, correlationId={}",
-                KafkaConstants.PAYMENTS_EVENTS_TOPIC, key, event.eventId(),
-                event.paymentId(), event.correlationId());
+        if (event instanceof PaymentCompletedEvent e) {
+            key = e.orderId().toString();
+        } else {
+            key = ((PaymentRefundedEvent) event).orderId().toString();
+        }
+        log.info("Publishing {} to Kafka {}: key={}, correlationId={}",
+                type, KafkaConstants.PAYMENTS_EVENTS_TOPIC, key,
+                (event instanceof PaymentCompletedEvent e) ? e.correlationId()
+                        : ((PaymentRefundedEvent) event).correlationId());
         try {
-            kafka.send(KafkaConstants.PAYMENTS_EVENTS_TOPIC, key, json)
-                    .get(properties.getConfirmTimeout().toMillis(), TimeUnit.MILLISECONDS);
+            org.apache.kafka.clients.producer.ProducerRecord<String, String> record =
+                    new org.apache.kafka.clients.producer.ProducerRecord<>(
+                            KafkaConstants.PAYMENTS_EVENTS_TOPIC, key, json);
+            record.headers().add(KafkaConstants.EVENT_TYPE_HEADER,
+                    type.getBytes(StandardCharsets.UTF_8));
+            kafka.send(record).get(properties.getConfirmTimeout().toMillis(),
+                    TimeUnit.MILLISECONDS);
         } catch (Exception e) {
             // аналог «нет publisher confirm» из RabbitMQ: событие НЕ доставлено
-            throw new EventPublishException("Kafka did not confirm PaymentCompleted "
-                    + "publish to " + KafkaConstants.PAYMENTS_EVENTS_TOPIC + ": "
-                    + e.getMessage(), e);
+            throw new EventPublishException("Kafka did not confirm " + type + " publish to "
+                    + KafkaConstants.PAYMENTS_EVENTS_TOPIC + ": " + e.getMessage(), e);
         }
     }
 }

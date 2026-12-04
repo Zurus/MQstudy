@@ -2,6 +2,7 @@ package com.example.mq.order.outbox;
 
 import com.example.mq.common.OrderCancelledEvent;
 import com.example.mq.common.OrderCreatedEvent;
+import com.example.mq.common.OrderFailedEvent;
 import com.example.mq.common.OrderPaidEvent;
 import com.example.mq.order.persistence.OutboxEntryRepository;
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -65,6 +66,11 @@ public class OutboxOrderEventPublisher implements com.example.mq.order.events.Or
     @Override
     public void publishOrderCancelled(OrderCancelledEvent event) {
         write(OutboxEventType.ORDER_CANCELLED, event.orderId(), event);
+    }
+
+    @Override
+    public void publishOrderFailed(OrderFailedEvent event) {
+        write(OutboxEventType.ORDER_FAILED, event.orderId(), event);
     }
 
     /**

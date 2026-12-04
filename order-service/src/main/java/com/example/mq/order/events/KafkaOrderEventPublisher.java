@@ -1,41 +1,42 @@
 package com.example.mq.order.events;
 
 import com.example.mq.common.KafkaConstants;
-import com.example.mq.common.MqProperties;
 import com.example.mq.common.OrderCancelledEvent;
 import com.example.mq.common.OrderCreatedEvent;
+import com.example.mq.common.OrderFailedEvent;
 import com.example.mq.common.OrderPaidEvent;
 import com.example.mq.common.errors.EventPublishException;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.kafka.support.SendResult;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.kafka.core.KafkaTemplate;
-import org.springframework.kafka.support.SendResult;
 import org.springframework.stereotype.Component;
 
+import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 
 /**
- * Публикатор событий заказа в Kafka (Kafka-режим, этап 5) —
- * с этапа 7 реализует порт {@link com.example.mq.order.outbox.OrderEventSender}
- * и его ЕДИНСТВЕННЫЙ вызывающий — {@link com.example.mq.order.outbox.OutboxRelay}.
+ * Этап 5 (Kafka), переписан в этапе 7 под порт
+ * {@link com.example.mq.order.outbox.OrderEventSender}: ЕДИНСТВЕННЫЙ, кто
+ * ходит от order-service в Kafka (вызывается только OutboxRelay).
  *
- * <p>Ключевое отличие от этапа 5: класс больше НЕ публикует события из
- * бизнес-транзакции. Бизнес-код (OrderService) пишет события в outbox
- * (таблица, та же транзакция), а relay ходит сюда — вне бизнес-транзакций.
- * Dual write устранён (см. README «Этап 7»).
- *
+ * <p>Расширен в этапе 8 (saga):
  * <ul>
- *   <li>Топик {@value KafkaConstants#ORDERS_EVENTS_TOPIC}, key = orderId:
- *       события одного заказа — в одну партицию, порядок сохранён (этап 5);</li>
- *   <li>acks=all (этап 3): {@link #publish} блокирует до подтверждения
- *       записи брокером (producer delivery timeout, retries внутри него);
- *       без подтверждения — {@link EventPublishException}, relay повторит
- *       запись outbox с backoff.</li>
+ *   <li>каждое сообщение получает заголовок {@code x-event-type} — тип
+ *       события; consumer'ы читают «полиглотный» топик orders.events
+ *       (OrderCreated + OrderCancelled + OrderPaid + OrderFailed) и
+ *       dispatch'ат по заголовку;</li>
+ *   <li>новый тип — {@link OrderFailedEvent} (saga упала до оплаты).</li>
  * </ul>
+ *
+ * <p>Гарантия: блокирующий {@code .get()} — возврат = подтверждение
+ * брокера (acks=all, delivery.timeout.ms=10s, retries=5 внутри него);
+ * без подтверждения — {@link EventPublishException}, relay повторит
+ * запись outbox с backoff.
  */
 @Component
 @ConditionalOnProperty(prefix = "app.kafka", name = "enabled", havingValue = "true")
@@ -54,17 +55,22 @@ public class KafkaOrderEventPublisher implements com.example.mq.order.outbox.Ord
 
     @Override
     public void send(OrderCreatedEvent event) {
-        publish("OrderCreated", event.orderId(), event);
+        publish(KafkaConstants.EVENT_ORDER_CREATED, event.orderId(), event);
     }
 
     @Override
     public void send(OrderPaidEvent event) {
-        publish("OrderPaid", event.orderId(), event);
+        publish(KafkaConstants.EVENT_ORDER_PAID, event.orderId(), event);
     }
 
     @Override
     public void send(OrderCancelledEvent event) {
-        publish("OrderCancelled", event.orderId(), event);
+        publish(KafkaConstants.EVENT_ORDER_CANCELLED, event.orderId(), event);
+    }
+
+    @Override
+    public void send(OrderFailedEvent event) {
+        publish(KafkaConstants.EVENT_ORDER_FAILED, event.orderId(), event);
     }
 
     /**
@@ -74,33 +80,37 @@ public class KafkaOrderEventPublisher implements com.example.mq.order.outbox.Ord
      * <p>Метод блокирующий: вызывается из relay (фоновая scheduled-задача),
      * не из бизнес-транзакции и не из REST-тредов.
      *
+     * @param type заголовок x-event-type (тип события для consumer'а, этап 8)
      * @throws EventPublishException брокер не подтвердил (таймаут/ошибка)
      *         — relay обработает: retry с backoff / FAILED.
      */
-    private void publish(String name, UUID orderId, Object event) {
+    private void publish(String type, UUID orderId, Object event) {
         String payload;
         try {
             payload = objectMapper.writeValueAsString(event);
         } catch (JsonProcessingException e) {
-            throw new EventPublishException("Cannot serialize " + name + " for orderId=" + orderId
+            throw new EventPublishException("Cannot serialize " + type + " for orderId=" + orderId
                     + ": " + e.getMessage(), e);
         }
         try {
             // .get() ждёт полный delivery producer'а (с retry внутри
             // delivery.timeout): возврат = подтверждение брокера (acks=all)
-            SendResult<String, String> result = kafka
-                    .send(KafkaConstants.ORDERS_EVENTS_TOPIC, orderId.toString(), payload)
-                    .get();
+            org.apache.kafka.clients.producer.ProducerRecord<String, String> record =
+                    new org.apache.kafka.clients.producer.ProducerRecord<>(
+                            KafkaConstants.ORDERS_EVENTS_TOPIC, orderId.toString(), payload);
+            record.headers().add(KafkaConstants.EVENT_TYPE_HEADER,
+                    type.getBytes(StandardCharsets.UTF_8));
+            SendResult<String, String> result = kafka.send(record).get();
             log.info("{} published to {} for orderId={} (broker ack, offset={})",
-                    name, KafkaConstants.ORDERS_EVENTS_TOPIC, orderId,
+                    type, KafkaConstants.ORDERS_EVENTS_TOPIC, orderId,
                     result.getRecordMetadata().offset());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new EventPublishException("Interrupted while publishing " + name
+            throw new EventPublishException("Interrupted while publishing " + type
                     + " for orderId=" + orderId, e);
         } catch (ExecutionException e) {
             // TimeoutException (delivery timeout) или broker error
-            throw new EventPublishException(name + " not acknowledged by broker for orderId="
+            throw new EventPublishException(type + " not acknowledged by broker for orderId="
                     + orderId + ": " + e.getMessage(), e);
         }
     }

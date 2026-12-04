@@ -1,6 +1,7 @@
 package com.example.mq.payment.events;
 
 import com.example.mq.common.PaymentCompletedEvent;
+import com.example.mq.common.PaymentRefundedEvent;
 import com.example.mq.common.RabbitConstants;
 import com.example.mq.common.errors.EventPublishException;
 import com.example.mq.common.publishing.ConfirmingPublisher;
@@ -52,5 +53,22 @@ public class PaymentEventPublisher {
         publisher.publish(RabbitConstants.EXCHANGE_FANOUT, RabbitConstants.PAYMENT_COMPLETED_ROUTING_KEY,
                 "PaymentCompleted " + event.eventId(), event);
         // при отсутствии подтверждения ConfirmingPublisher бросит EventPublishException
+    }
+
+    /**
+     * Этап 8: PaymentRefunded (компенсация). В RabbitMQ-режиме saga-поток
+     * не используется (saga — Kafka-этап 8); публикуется как копия
+     * (topic + fanout → audit) для полноты контракта событий.
+     */
+    public void publishPaymentRefunded(PaymentRefundedEvent event) {
+        log.info("Publishing PaymentRefunded (publisher confirms on): eventId={}, paymentId={}, "
+                        + "orderId={}, correlationId={} -> {} + {} [{}]",
+                event.eventId(), event.paymentId(), event.orderId(), event.correlationId(),
+                RabbitConstants.EXCHANGE, RabbitConstants.EXCHANGE_FANOUT,
+                RabbitConstants.PAYMENT_REFUNDED_ROUTING_KEY);
+        publisher.publish(RabbitConstants.EXCHANGE, RabbitConstants.PAYMENT_REFUNDED_ROUTING_KEY,
+                "PaymentRefunded " + event.eventId(), event);
+        publisher.publish(RabbitConstants.EXCHANGE_FANOUT, RabbitConstants.PAYMENT_REFUNDED_ROUTING_KEY,
+                "PaymentRefunded " + event.eventId(), event);
     }
 }

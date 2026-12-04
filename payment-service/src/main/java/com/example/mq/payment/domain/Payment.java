@@ -7,6 +7,7 @@ import jakarta.persistence.EnumType;
 import jakarta.persistence.Enumerated;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
+import jakarta.persistence.Version;
 
 import java.math.BigDecimal;
 import java.time.Instant;
@@ -38,6 +39,17 @@ public class Payment {
     @Column(name = "created_at", nullable = false)
     private Instant createdAt;
 
+    /**
+     * Этап 8B: optimistic locking. Гонка двух OrderCancelled (редоставление
+     * на двух экземплярах) за перевод COMPLETED -> REFUNDED не «перетирает»
+     * возвраты: проигравший UPDATE ... WHERE version=N получает 0 строк ->
+     * OptimisticLockException -> откат -> redelivery -> dубликат по маркеру
+     * eventId -> no-op. Деньги возвращаются ровно один раз.
+     */
+    @Version
+    @Column(nullable = false)
+    private Long version;
+
     protected Payment() {
         // для JPA
     }
@@ -60,6 +72,19 @@ public class Payment {
 
     public void fail() {
         this.status = PaymentStatus.FAILED;
+    }
+
+    /**
+     * Этап 8 (saga): компенсация — возврат средств клиенту.
+     * Только из COMPLETED: PENDING (ещё не списано), FAILED (не списано)
+     * и REFUNDED (уже возвращено) возвращать нечего.
+     */
+    public void refund() {
+        if (status != PaymentStatus.COMPLETED) {
+            throw new IllegalStateException(
+                    "Refund applies only to COMPLETED payments, current: " + status);
+        }
+        this.status = PaymentStatus.REFUNDED;
     }
 
     public UUID getId() {

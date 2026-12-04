@@ -10,6 +10,8 @@ public record OrderResponse(
         UUID id,
         String customerId,
         BigDecimal amount,
+        String productId,
+        Integer quantity,
         OrderStatus status,
         String correlationId,
         Instant createdAt,

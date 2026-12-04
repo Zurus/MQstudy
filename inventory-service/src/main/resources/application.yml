@@ -24,6 +24,9 @@ spring:
     username: ${RABBITMQ_USER:app}
     password: ${RABBITMQ_PASSWORD:app}
     # Этап 4: consumer'ы упрощённые (auto-ack), listener-настройки не нужны
+  kafka:
+    # Этап 8 (saga): используется только в Kafka-режиме (профиль "kafka")
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
 
 server:
   port: 8082
@@ -32,10 +35,33 @@ app:
   mq:
     # Публикатор с publisher confirms (этап 3): таймаут ожидания подтверждения
     confirm-timeout: 5s
-    # retry-параметры в этом сервисе не используются (consumer без retry/DLQ)
+    # retry-параметры: в Rabbit-режиме не используются (consumer без retry/DLQ),
+    # в Kafka-режиме (этап 8) — bounded retry listener'а
     retry:
       max-retries: 3
       backoff-base: 1s
+  # Этап 8: выбор транспорта событий — включается ровно один (как у других сервисов).
+  # Дефолт — RabbitMQ (этапы 3-4); Kafka включается профилем "kafka" ниже.
+  rabbitmq:
+    enabled: true
+  kafka:
+    enabled: false
+
+---
+# Kafka-режим (этап 8, saga):
+#   docker compose --profile kafka up -d
+#   mvn -pl inventory-service spring-boot:run -Dspring-boot.run.profiles=kafka
+# inventory-service читает PaymentCompleted из payments.events, резервирует товар
+# и публикует InventoryReserved/InventoryFailed в inventory.events (key = orderId).
+spring:
+  config:
+    activate:
+      on-profile: kafka
+app:
+  rabbitmq:
+    enabled: false
+  kafka:
+    enabled: true
 
 management:
   endpoints:

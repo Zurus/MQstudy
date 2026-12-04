@@ -13,13 +13,17 @@ import java.util.concurrent.ConcurrentHashMap;
  * учебный инструмент (используется интеграционными тестами, армится через
  * REST {@code /internal/simulator/fault/{point}}).
  *
- * <p>Имитирует сбой процесса (крах) в одном из двух моментов ВНУТРИ
+ * <p>Имитирует сбой процесса (крах) в одном из четырёх моментов ВНУТРИ
  * транзакции обработки события:
  * <ul>
  *   <li>{@code BEFORE_MARKER} — между получением события и сохранением
  *       маркера eventId;</li>
  *   <li>{@code AFTER_MARKER} — между сохранением маркера и бизнес-операцией
- *       (создание/обработка платёжа).</li>
+ *       (создание/обработка платёжа);</li>
+ *   <li>этап 8 (saga): {@code REFUND_BEFORE_MARKER} / {@code REFUND_AFTER_MARKER} —
+ *       то же самое, но для компенсирующей операции (OrderCancelled ->
+ *       платёж REFUNDED). Сбой компенсации НЕ теряет её: маркер и refund
+ *       в одной транзакции, redelivery повторяет с нуля.</li>
  * </ul>
  *
  * <p>Сбой одноразовый (one-shot): срабатывает один раз и сам снимается —
@@ -39,7 +43,11 @@ public class ConsumerFaultSimulator {
         /** Сбой между получением события и сохранением маркера. */
         BEFORE_MARKER,
         /** Сбой между сохранением маркера и бизнес-операцией. */
-        AFTER_MARKER
+        AFTER_MARKER,
+        /** Этап 8: сбой компенсации до маркера eventId. */
+        REFUND_BEFORE_MARKER,
+        /** Этап 8: сбой компенсации после маркера, до refund. */
+        REFUND_AFTER_MARKER
     }
 
     private static final Logger log = LoggerFactory.getLogger(ConsumerFaultSimulator.class);

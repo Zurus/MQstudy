@@ -61,7 +61,13 @@ public final class RabbitConstants {
     public static final String ORDER_PAID_ROUTING_KEY = "order.paid";
     public static final String ORDER_CANCELLED_ROUTING_KEY = "order.cancelled";
 
+    /** Этап 8: saga-сбой заказа до оплаты (функциональных потребителей нет). */
+    public static final String ORDER_FAILED_ROUTING_KEY = "order.failed";
+
     public static final String PAYMENT_COMPLETED_ROUTING_KEY = "payment.completed";
+
+    /** Этап 8: возврат средств (компенсация; функциональных потребителей нет). */
+    public static final String PAYMENT_REFUNDED_ROUTING_KEY = "payment.refunded";
 
     // ---------- события инвентаря (routing keys) ----------
 

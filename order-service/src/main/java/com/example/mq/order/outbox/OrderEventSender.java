@@ -2,6 +2,7 @@ package com.example.mq.order.outbox;
 
 import com.example.mq.common.OrderCancelledEvent;
 import com.example.mq.common.OrderCreatedEvent;
+import com.example.mq.common.OrderFailedEvent;
 import com.example.mq.common.OrderPaidEvent;
 
 /**
@@ -13,8 +14,10 @@ import com.example.mq.common.OrderPaidEvent;
  * события «в брокер» исключительно через запись в outbox — broker call
  * из бизнес-транзакции исчезает.
  *
- * <p>Реализация (Kafka-режим): {@link com.example.mq.order.events.KafkaOrderEventPublisher}
- * (topic orders.events, key = orderId, acks=all, ожидание подтверждения).
+ * <p>Реализация (Kafka-режим):
+ * {@link com.example.mq.order.events.KafkaOrderEventPublisher}
+ * (topic orders.events, key = orderId, acks=all, ожидание подтверждения,
+ * заголовок x-event-type — тип события, этап 8).
  */
 public interface OrderEventSender {
 
@@ -24,5 +27,9 @@ public interface OrderEventSender {
 
     void send(OrderPaidEvent event);
 
+    /** Этап 8: инициирует компенсацию платежа в payment-service. */
     void send(OrderCancelledEvent event);
+
+    /** Этап 8: saga упала до оплаты — функциональных потребителей нет. */
+    void send(OrderFailedEvent event);
 }

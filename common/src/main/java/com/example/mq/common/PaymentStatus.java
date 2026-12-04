@@ -4,5 +4,7 @@ package com.example.mq.common;
 public enum PaymentStatus {
     PENDING,
     COMPLETED,
-    FAILED
+    FAILED,
+    /** Этап 8 (saga): платёж возвращён клиенту (компенсация). */
+    REFUNDED
 }

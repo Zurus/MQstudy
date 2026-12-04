@@ -12,6 +12,8 @@ public class OrderMapper {
                 order.getId(),
                 order.getCustomerId(),
                 order.getAmount(),
+                order.getProductId(),
+                order.getQuantity(),
                 order.getStatus(),
                 order.getCorrelationId(),
                 order.getCreatedAt(),

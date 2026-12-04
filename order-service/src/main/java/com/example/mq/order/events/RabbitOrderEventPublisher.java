@@ -2,6 +2,7 @@ package com.example.mq.order.events;
 
 import com.example.mq.common.OrderCancelledEvent;
 import com.example.mq.common.OrderCreatedEvent;
+import com.example.mq.common.OrderFailedEvent;
 import com.example.mq.common.OrderPaidEvent;
 import com.example.mq.common.RabbitConstants;
 import com.example.mq.common.publishing.ConfirmingPublisher;
@@ -97,5 +98,23 @@ public class RabbitOrderEventPublisher implements OrderEventPublisher {
                 "OrderCancelled " + event.eventId(), event);
         publisher.publish(RabbitConstants.EXCHANGE_FANOUT, RabbitConstants.ORDER_CANCELLED_ROUTING_KEY,
                 "OrderCancelled " + event.eventId(), event);
+    }
+
+    /**
+     * OrderFailed (этап 8): saga упала до оплаты — функциональных
+     * потребителей нет (копия — audit через fanout). В Kafka-режиме
+     * saga-поток живёт в Kafka (см. README «Этап 8»).
+     */
+    @Override
+    public void publishOrderFailed(OrderFailedEvent event) {
+        log.info("Publishing OrderFailed (publisher confirms on): eventId={}, orderId={}, "
+                        + "correlationId={} -> {} + {} [{}]",
+                event.eventId(), event.orderId(), event.correlationId(),
+                RabbitConstants.EXCHANGE, RabbitConstants.EXCHANGE_FANOUT,
+                RabbitConstants.ORDER_FAILED_ROUTING_KEY);
+        publisher.publish(RabbitConstants.EXCHANGE, RabbitConstants.ORDER_FAILED_ROUTING_KEY,
+                "OrderFailed " + event.eventId(), event);
+        publisher.publish(RabbitConstants.EXCHANGE_FANOUT, RabbitConstants.ORDER_FAILED_ROUTING_KEY,
+                "OrderFailed " + event.eventId(), event);
     }
 }
