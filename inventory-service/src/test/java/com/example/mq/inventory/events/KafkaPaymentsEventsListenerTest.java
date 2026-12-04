@@ -3,10 +3,13 @@ package com.example.mq.inventory.events;
 import com.example.mq.common.KafkaConstants;
 import com.example.mq.common.MqProperties;
 import com.example.mq.common.PaymentCompletedEvent;
+import com.example.mq.common.dlq.DlqMetrics;
+import com.example.mq.common.dlq.KafkaConsumerPipeline;
 import com.example.mq.common.errors.NonRetryableException;
 import com.example.mq.common.errors.TransientException;
 import com.example.mq.inventory.service.InventoryService;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.junit.jupiter.api.BeforeEach;
@@ -35,16 +38,20 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * Unit-тесты KafkaPaymentsEventsListener (этап 8, saga) — bounded retry + DLT:
+ * Unit-тесты KafkaPaymentsEventsListener (этап 8, расширено 8C) —
+ * listener-«обвязка» общего {@link KafkaConsumerPipeline}:
  * <ul>
  *   <li>успех → ack, без DLT;</li>
- *   <li>transient → ровно max-retries повторов в памяти, затем DLT —
- *       бесконечного retry нет (конечная точка);</li>
- *   <li>poison (нечитаемый JSON) → сразу DLT, обработка не запускалась;</li>
- *   <li>non-retryable → сразу DLT;</li>
- *   <li>DLT не подтверждена → оригинал НЕ ack'ится (redelivery, no data loss);</li>
- *   <li>чужие события (PaymentRefunded) → log + ack, без обработки.</li>
+ *   <li>transient → bounded retry в pipeline, затем DLT (RETRY_EXHAUSTED);</li>
+ *   <li>poison (нечитаемый JSON) → сразу DLT (INVALID_JSON),
+ *       обработка не запускалась;</li>
+ *   <li>non-retryable → сразу DLT (NON_RETRYABLE);</li>
+ *   <li>DLT не подтверждена → оригинал НЕ ack'ится (redelivery); после
+ *       лимита неудач — drop + ack (партиция не блокируется, этап 8C);</li>
+ *   <li>чужие события (PaymentRefunded) → skip + ack, без DLT;</li>
+ *   <li>unknown eventType → DLT (UNKNOWN_EVENT_TYPE, этап 8C).</li>
  * </ul>
+ * (Полное поведение pipeline'а — KafkaConsumerPipelineTest в common.)
  */
 @ExtendWith(MockitoExtension.class)
 class KafkaPaymentsEventsListenerTest {
@@ -62,6 +69,7 @@ class KafkaPaymentsEventsListenerTest {
 
     private final ObjectMapper objectMapper = new ObjectMapper().findAndRegisterModules();
     private final MqProperties properties = new MqProperties();
+    private final DlqMetrics metrics = new DlqMetrics(new SimpleMeterRegistry());
 
     private final UUID orderId = UUID.randomUUID();
     private PaymentCompletedEvent paymentCompletedEvent;
@@ -71,8 +79,10 @@ class KafkaPaymentsEventsListenerTest {
         // быстрый backoff, мало retry: тесты не ждут реальные секунды
         properties.getRetry().setMaxRetries(2);
         properties.getRetry().setBackoffBase(java.time.Duration.ofMillis(1));
-        listener = new KafkaPaymentsEventsListener(inventoryService, kafka,
-                objectMapper, properties);
+        properties.getDlt().setMaxPublishFailures(3);
+        var pipeline = new KafkaConsumerPipeline(kafka, properties, metrics,
+                KafkaConstants.PAYMENTS_EVENTS_DLT);
+        listener = new KafkaPaymentsEventsListener(inventoryService, pipeline, objectMapper);
         paymentCompletedEvent = PaymentCompletedEvent.forPayment(
                 UUID.randomUUID(), orderId, new BigDecimal("100.00"),
                 "product-1", 1, "corr-test");
@@ -138,7 +148,7 @@ class KafkaPaymentsEventsListenerTest {
         // тот же key (orderId): порядок/аудит по заказу сохраняются
         assertThat(dl.key()).isEqualTo(orderId.toString());
         assertThat(new String(dl.headers().lastHeader(KafkaConstants.DL_REASON_HEADER).value()))
-                .startsWith("transient-retries-exhausted");
+                .startsWith("RETRY_EXHAUSTED:");
         // оригинал ack'нут ПОСЛЕ подтверждения DLT — нет ни потери, ни зацикливания
         verify(ack).acknowledge();
     }
@@ -155,7 +165,7 @@ class KafkaPaymentsEventsListenerTest {
         ProducerRecord<String, String> dl = captureDltRecord();
         assertThat(dl.topic()).isEqualTo(KafkaConstants.PAYMENTS_EVENTS_DLT);
         assertThat(new String(dl.headers().lastHeader(KafkaConstants.DL_REASON_HEADER).value()))
-                .startsWith("poison:");
+                .startsWith("INVALID_JSON:");
         verify(ack).acknowledge();
     }
 
@@ -174,7 +184,7 @@ class KafkaPaymentsEventsListenerTest {
         ProducerRecord<String, String> dl = captureDltRecord();
         assertThat(dl.topic()).isEqualTo(KafkaConstants.PAYMENTS_EVENTS_DLT);
         assertThat(new String(dl.headers().lastHeader(KafkaConstants.DL_REASON_HEADER).value()))
-                .startsWith("non-retryable:");
+                .startsWith("NON_RETRYABLE:");
         verify(ack).acknowledge();
     }
 
@@ -193,10 +203,48 @@ class KafkaPaymentsEventsListenerTest {
         verify(inventoryService, times(3)).processPaymentCompleted(
                 any(), any(), any(), any(), any());
         verify(ack, never()).acknowledge();
+        assertThat(metrics.dropped(KafkaConstants.PAYMENTS_EVENTS_DLT)).isZero();
+    }
+
+    @Test
+    void dltPublishFailsBeyondLimit_recordDroppedAndAcked_partitionKeepsMoving() {
+        // Этап 8C: если САМА DLT недоступна, бесконечная redelivery заблокировала
+        // бы партицию навсегда (head-of-line). После maxPublishFailures=3 неудач
+        // — drop + ack: партиция продолжает движение, инцидент виден по метрике.
+        doAnswer(inv -> CompletableFuture.failedFuture(
+                new RuntimeException("kafka down")))
+                .when(kafka).send(any(ProducerRecord.class));
+
+        ConsumerRecord<String, String> r = paymentCompletedRecord(
+                KafkaConstants.EVENT_PAYMENT_COMPLETED, "{not-json");
+        for (int i = 0; i < 2; i++) {
+            listener.onPaymentsEvents(r, ack);
+        }
+        verify(ack, never()).acknowledge();
+
+        listener.onPaymentsEvents(r, ack); // 3-я попытка — лимит исчерпан
+
+        verify(ack, times(1)).acknowledge();
+        assertThat(metrics.dropped(KafkaConstants.PAYMENTS_EVENTS_DLT)).isEqualTo(1);
+    }
+
+    @Test
+    void unknownEventType_goesToDlt() {
+        kafkaSendOk();
+        listener.onPaymentsEvents(paymentCompletedRecord("TotallyNewEvent", "{}"), ack);
+
+        verify(inventoryService, never())
+                .processPaymentCompleted(any(), any(), any(), any(), any());
+        ProducerRecord<String, String> dl = captureDltRecord();
+        assertThat(dl.topic()).isEqualTo(KafkaConstants.PAYMENTS_EVENTS_DLT);
+        assertThat(new String(dl.headers().lastHeader(KafkaConstants.DL_REASON_HEADER).value()))
+                .startsWith("UNKNOWN_EVENT_TYPE:");
+        verify(ack).acknowledge();
     }
 
     @Test
     void paymentRefundedEvent_isNotForInventory_shouldAckWithoutProcessing() {
+        kafkaSendOk();
         listener.onPaymentsEvents(paymentCompletedRecord(
                 KafkaConstants.EVENT_PAYMENT_REFUNDED, "{\"whatever\":true}"), ack);
 

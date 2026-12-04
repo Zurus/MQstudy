@@ -15,7 +15,7 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
  *   <li>БД: PostgreSQL inventorydb (таблица reservations).</li>
  * </ul>
  */
-@SpringBootApplication
+@SpringBootApplication(excludeName = "org.springframework.boot.autoconfigure.kafka.KafkaAdminAutoConfiguration")
 public class InventoryApplication {
 
     public static void main(String[] args) {

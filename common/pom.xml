@@ -40,6 +40,19 @@
             <artifactId>spring-boot</artifactId>
         </dependency>
         <!--
+            Этап 8C: spring-boot-autoconfigure — @ConditionalOnProperty/
+            @ConditionalOnMissingBean в KafkaDlqConfig; spring-web — REST-
+            контроллер replay (DlqReplayController) живёт в common.
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-autoconfigure</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-web</artifactId>
+        </dependency>
+        <!--
             Этап 3: publisher confirms на уровне AMQP-протокола (ConfirmingPublisher):
             channel.confirmSelect() + waitForConfirms() из amqp-client,
             ConnectionFactory из spring-rabbit. Сами сервисы получают эти
@@ -53,6 +66,34 @@
         <dependency>
             <groupId>com.rabbitmq</groupId>
             <artifactId>amqp-client</artifactId>
+        </dependency>
+        <!--
+            Этап 8C (poison/DLQ/replay): общий KafkaConsumerPipeline + DlqReplayer
+            живут в common, поэтому spring-kafka (KafkaTemplate, примитивы
+            listener'ов) и spring-tx (DataAccessException в таблице ошибок
+            pipeline'а) нужны уже здесь. Всем Rabbit-сервисам (notification/audit)
+            это добавляет классы spring-kafka на classpath — для них
+            KafkaAdminAutoConfiguration ИСКЛЮЧЕНА в @SpringBootApplication
+            (как в order-service с этапа 5), чтобы при старте без Kafka-брокера
+            не было ожидания ~60s (KafkaAdmin пробует listTopics при refresh).
+        -->
+        <dependency>
+            <groupId>org.springframework.kafka</groupId>
+            <artifactId>spring-kafka</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-tx</artifactId>
+        </dependency>
+        <!--
+            Этап 8C: метрики (DLQ size / error rate / replay / reprocessed).
+            micrometer-core — только API счётчиков; реестр (MeterRegistry) даёт
+            либо actuator сервиса (kafka-режим), либо SimpleMeterRegistry
+            (fallback в KafkaDlqConfig / unit-тесты).
+        -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-core</artifactId>
         </dependency>
 
         <dependency>

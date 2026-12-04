@@ -17,7 +17,7 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
  *   <li>API: GET /audits — просмотр журнала.</li>
  * </ul>
  */
-@SpringBootApplication
+@SpringBootApplication(excludeName = "org.springframework.boot.autoconfigure.kafka.KafkaAdminAutoConfiguration")
 public class AuditApplication {
 
     public static void main(String[] args) {

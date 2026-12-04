@@ -16,7 +16,7 @@ partitions/keys/consumer groups, идемпотентность, saga, набл�
 | **5** | **Apache Kafka: topics, partitions, key=orderId, consumer groups, manual offsets, DLT (профиль `kafka`, параллельно с RabbitMQ)** | ✅ |
 | **6** | **Идемпотентность в БД: маркер eventId (маркер + бизнес-операция в одной транзакции), три уровня защиты (consumer / business / DB-unique)** | ✅ |
 | **7** | **Transactional outbox (Kafka-режим: событие пишется в outbox в той же транзакции, что и заказ; relay публикует из outbox в Kafka, retry + backoff + FAILED)** | ✅ |
-| **8** | **Saga с компенсациями (choreography на Kafka: order + payment + inventory, заказ CONFIRMED / компенсация до CANCELLED) + 8B — конкурентная обработка и идемпотентность** | ✅ **текущий** |
+| **8** | **Saga с компенсациями (choreography на Kafka: order + payment + inventory, заказ CONFIRMED / компенсация до CANCELLED) + 8B — конкурентная обработка и идемпотентность + 8C — poison messages, DLQ и безопасный replay** | ✅ **текущий** |
 | 9 | Наблюдаемость: Micrometer, Prometheus, Grafana | ⏳ |
 | 10 | (опц.) финальная полировка | ⏳ |
 
@@ -2390,4 +2390,313 @@ mvn -pl order-service test              # unit + SagaIntegrationTest, тесты
       почему «проверка в коде» без unique-ограничения недостаточна
       (TOCTOU), три уровня защиты, optimistic locking.
 - [x] Регрессия этапов 5-8 зелёная; без Docker-демона E2E-тесты
+      корректно пропускаются.
+
+---
+
+## Этап 8C: poison messages, DLQ и безопасный replay
+
+Этап 8B показал, что **дубли** опасны. Этап 8C отвечает на другой вопрос:
+что делать, если сообщение **некорректно** — его нельзя ни обработать, ни
+повторять бесконечно. Одиночный poison message не должен блокировать
+остальные события, а после устранения причины сообщение должно можно
+**безопасно повторить (replay)** без дублей и повторных компенсаций.
+
+### Что такое poison message
+
+Poison message — сообщение, которое consumer **не может обработать ни при
+каких условиях**: битое тело (не JSON), неизвестный тип события, нарушенная
+схема, нарушение бизнес-правил. Повторная доставка такого сообщения не
+помогает — результат будет тем же. Поэтому:
+
+- **нельзя бесконечно requeue/retry**: каждая неудачная попытка занимает
+  consumer и (при manual ack + synchronous listener) **блокирует
+  партицию** — все следующие сообщения этой партиции (а это все события
+  конкретного заказа!) ждут за poison'ом. Это head-of-line blocking;
+- **нельзя молча выбрасывать** (silently drop): событие исчезнет без
+  следа, saga зависнет в промежуточном состоянии, и никто не поймёт
+  почему;
+- **нельзя падать с исключением в listener'е** без контроля: Spring
+  Kafka-контейнер по умолчанию redeliver'ит сообщение (или, при
+  `AckMode.RECORD` и ошибке, откатит offset) — и получим тот же зацикл
+  или, хуже, сбитые offset'ы группы.
+
+Правильный выход — **DLT (Dead Letter Topic)**: после ограниченного числа
+попыток (или сразу, если retry бессмысленен) сообщение перепубликуется в
+отдельный топик-«кладбище» и **ack'ится только после подтверждения
+записи в DLT**. Основная партиция продолжает двигаться; запись остаётся
+в DLT как артефакт для диагностики и replay.
+
+### Когда сообщение попадает в DLQ (и с какой причиной)
+
+Единый конвейер `KafkaConsumerPipeline` (в `common`) — одна линия
+обработки для ВСЕХ Kafka-listener'ов order/payment/inventory. Listener
+отвечает только за dispatch по `x-event-type` и бизнес-хэндлер.
+
+| Что обнаружено | Поведение | Причина в DLQ |
+|---|---|---|
+| тело не JSON | сразу DLQ (повторять parse бессмысленно) | `INVALID_JSON` |
+| `x-event-type` не из известного словаря (`KNOWN_EVENT_TYPES`) | сразу DLQ (consumer не должен гадать) | `UNKNOWN_EVENT_TYPE` |
+| тип известен, но не для этого сервиса | skip + ack, без DLQ (это не ошибка) | — |
+| нарушена схема (нет `orderId`, `amount <= 0`, нет `quantity` и т.п.) | сразу DLQ | `SCHEMA_VIOLATION` |
+| нарушено бизнес-правило (напр. `PaymentCompleted` без `paymentId`) | сразу DLQ | `BUSINESS_RULE_VIOLATION` |
+| transient-сбой (БД недоступна, платёжный шлюз down, сбой publish) | **bounded retry в памяти** (`app.mq.retry.max-retries` + backoff `app.mq.retry.backoff-base`) -> после исчерпания | `RETRY_EXHAUSTED` |
+| `NonRetryableException` (шлюз отклоняет, бизнес-ошибка) | сразу DLQ | `NON_RETRYABLE` |
+| непредвиденное исключение (NPE и т.п.) | сразу DLQ (с сохранением типа) | `UNEXPECTED` |
+
+Причина пишется в заголовок `x-dl-reason` в формате `КОД: детали` — код
+машиночитаем (метрики, фильтр), детали — для человека.
+
+### Как устроена запись в DLT (почему «не блокирует»)
+
+1. Pipeline **никогда не выбрасывает** исключение наружу из listener'а —
+   все ветки завершаются либо `ack`, либо попыткой записи в DLT.
+2. Публикация в DLT — **синхронная и подтверждённая**:
+   `KafkaTemplate.send(dlTopic, ...).get(confirmTimeout)`.
+3. `ack` оригинала — **только после** подтверждения записи в DLT. Если DLT
+   недоступна в этот момент — оригинал НЕ ack'ится, и Kafka честно
+   redeliver'ит сообщение позже (ничего не теряется).
+4. Защита от «DLT упала и лежит»: если **одна и та же запись**
+   (`topic-partition-offset`) не может попасть в DLT
+   `app.mq.dlt.max-publish-failures` (по умолчанию 3) раз подряд —
+   pipeline делает **осознанный drop**: ack'ит оригинал и считает
+   метрику `mq.dlq.dropped`. Это trade-off «одно потерянное сообщение vs
+   вечный стоп всей партиции»: потерю видно по метрике, а стоп потока —
+   нет (он проявляется как «saga зависла» у всех заказов этой партиции).
+
+Запись в DLT несёт всё, что нужно для replay:
+
+- исходный `value` (тело события) и `key` (= `orderId` — replay вернётся
+  в ту же партицию, порядок по заказу сохранён);
+- исходные заголовки события (`x-event-type`, `x-correlation-id` ...);
+- добавленные `x-dl-source-topic` (в какой топик replay) и
+  `x-dl-reason` (почему упало);
+- `eventId`: если тело — JSON с `eventId`, берётся из тела; если нет
+  (poison non-JSON) — fallback `topic:offset` (уникален в пределах DLT).
+
+### Безопасный replay
+
+Replay — это **перепубликация** записи из DLQ обратно в исходный топик
+(с исходным key/value/headers). Безопасность replay НЕ обеспечивается
+механизмом replay, а **идемпотентностью consumer'ов** (этапы 6/8B):
+
+- технический уровень: маркер `processed_*.event_id` в одной транзакции с
+  бизнес-операцией — повторный eventId = no-op;
+- бизнес-уровень: `payments.order_id` UNIQUE, `reservations(order_id,
+  product_id)` UNIQUE, статусные guards (`PAID → CONFIRMED` только из
+  `CREATED`);
+- уровень компенсации: повторный `PaymentRefunded` не возвращает деньги
+  второй раз (статус `REFUNDED` уже установлен).
+
+Поэтому:
+
+- **replay не удаляет запись из DLQ** — Kafka append-only, DLQ остаётся
+  аудиторским следом («здесь было то-то, причина такая-то, в такой-то
+  момент»);
+- **повторный (двойной) replay** той же записи безопасен: consumer
+  признает eventId/бизнес-ключ уже обработанным и делает no-op;
+- replay не создаёт **повторных компенсаций**: повторный
+  `PaymentRefunded`/`OrderCancelled` проходит те же статусные guards.
+
+### Как replay на практике (REST)
+
+Каждый сервис знает свои DLQ-топики и поднимает REST-контроллер
+(`DlqReplayController` из `common`):
+
+```bash
+# список записей DLQ (eventId, тип, key, причина, preview тела)
+curl http://localhost:8081/internal/dlq/orders.events.dlt
+
+# точечный replay только выбранных eventId (безопасный сценарий:
+# сначала фиксим причину, потом replay'им конкретное сообщение)
+curl -X POST http://localhost:8081/internal/dlq/orders.events.dlt/replay \
+     -H 'Content-Type: application/json' \
+     -d '{"eventIds": ["<eventId>"]}'
+
+# replay ВСЕХ текущих записей (до 200) — осторожно, см. «риски»
+curl -X POST http://localhost:8081/internal/dlq/orders.events.dlt/replay \
+     -H 'Content-Type: application/json' -d '{}'
+
+# метрики DLQ
+curl http://localhost:8081/internal/dlq/metrics
+```
+
+Типичный сценарий оператора:
+
+1. алерт: `mq.dlq.size` вырос / `mq.dlq.events` растёт;
+2. `GET /internal/dlq/{topic}` — смотрим причину: `RETRY_EXHAUSTED`
+   (шлюз был down) vs `INVALID_JSON` (producer сломан);
+3. если `RETRY_EXHAUSTED`/`NON_RETRYABLE` и причина устранена — точечный
+   replay по eventId;
+4. если `INVALID_JSON` — replay не поможет (тело всё равно битое): чиним
+   producer, запись в DLQ остаётся как свидетельство инцидента;
+5. после replay проверяем результат по БД сервиса и метрикам
+   (`mq.replay.messages`, `mq.processed.messages`).
+
+### Риски replay (почему он «безопасен» только при условиях)
+
+- **Причина не устранена** — replay просто вернёт сообщение в DLQ второй
+  раз (новая запись, `RETRY_EXHAUSTED` снова). Это видно в DLQ, но
+  «автоматический replay в цикле» делать нельзя.
+- **Порядок**: replay'нутая запись добавляется в КОНЕЦ топика — после
+  более новых событий. Consumer'ы защищены идемпотентностью, но
+  «старое» событие может увидеть уже изменившееся состояние (напр. заказ
+  уже CONFIRMED) — это обрабатывается статусными guards (ignoring), а не
+  ошибкой.
+- **Consumer без идемпотентности**: если consumer не имеет маркера
+  eventId, replay создаст дубли (второй платёж!). Replay безопасен только
+  для идемпотентных consumer'ов — это условие этапов 6/8B, и оно
+  прописано в критериях.
+- **Масштаб**: replay «всех записей» при большом скоплении в DLQ —
+  ударный поток в основную тему; точечный replay по eventId — предпочтителен.
+- **DLQ не является накопителем на века**: размер (`mq.dlq.size`)
+  мониторится; старые записи в учебном проекте не удаляются
+  (append-only — осознанно), в проде нужна политика TTL/архивации.
+
+### Метрики (Micrometer)
+
+| Метрика | Тип | Что значит |
+|---|---|---|
+| `mq.dlq.events` (тег `topic`) | counter | сколько сообщений упало в DLQ (по кодам причин) |
+| `mq.dlq.size` (тег `topic`) | gauge | текущий размер DLQ (latest−earliest по партициям) |
+| `mq.dlq.error.rate` (тег `topic`) | gauge | доля некорректных/упавших событий от всех обработанных |
+| `mq.dlq.dropped` (тег `topic`) | counter | осознанные drop'ы при недоступной DLQ (критично!) |
+| `mq.replay.operations` | counter | сколько раз вызывали replay |
+| `mq.replay.messages` | counter | сколько сообщений перепубликовано из DLQ |
+| `mq.processed.messages` (тег `topic`, `outcome`) | counter | SUCCESS / DUPLICATE / SKIPPED — повторно обработанные = DUPLICATE |
+
+### Изменения в коде (этап 8C)
+
+`common` (новый пакет `com.example.mq.common.dlq`):
+
+- `KafkaConsumerPipeline` — единый конвейер: parse → validation →
+  business → handler, bounded retry, DLT-ветка с подтверждением, drop-защита;
+- `DlqReasons` — коды причин и формат `КОД: детали`;
+- `EventValidation` — проверки схемы/бизнеса (required, amount > 0 ...);
+- `DlqMetrics` — все метрики этапа;
+- `DlqRecord` — представление записи DLQ (eventId из JSON или
+  `topic:offset`), `DlqReplayer` — list/size/replay (AdminClient +
+  одноразовый consumer для инспекции), `ReplayResult`;
+- `DlqReplayController` — REST `GET/POST /internal/dlq/{dltTopic}`,
+  `GET /internal/dlq/metrics`;
+- `KafkaDlqConfig` — общие бины (`DlqMetrics`, контроллер); импортируется
+  сервисами через `@Import`;
+- `KafkaConstants.KNOWN_EVENT_TYPES` + `isKnownEventType`;
+- `MqProperties`: `app.mq.dlt.max-publish-failures` (default 3).
+
+Сервисы (order/payment/inventory):
+
+- `KafkaConfig` — бины `KafkaConsumerPipeline` (по одному на DLT-топик)
+  и `DlqReplayer` (destroyMethod `close`);
+- listener'ы переписаны на конвейер: dispatch по `x-event-type`, unknown
+  → DLQ, чужой известный тип → skip, бизнес-валидация событий
+  (`PaymentCompleted` должен нести `paymentId` и т.п.);
+- unit-тесты listener'ов переписаны под конвейер (причины `INVALID_JSON:`,
+  `UNKNOWN_EVENT_TYPE:`, `RETRY_EXHAUSTED:`, `NON_RETRYABLE:`), добавлены
+  тесты drop-защиты и unknown-type.
+
+### Тесты этапа 8C (требование → тест)
+
+| Требование | Тест |
+|---|---|
+| invalid JSON → DLQ, без обработки | `KafkaConsumerPipelineTest.invalidJson_goesToDlt_handlerNotInvoked`; `KafkaPaymentsEventsListenerTest.poisonRecord_shouldGoToDltImmediatelyWithoutProcessing`; E2E `DlqReplayIntegrationTest.invalidJsonPoison_goesToDlt_andDoesNotBlockSamePartition` |
+| unknown eventType → DLQ | `KafkaConsumerPipelineTest.unknownEventType_goesToDltAndAck`; `KafkaPaymentsEventsListenerTest.unknownEventType_goesToDlt`; E2E `unknownEventType_goesToDlt_andFlowContinues` |
+| schema/business violation → DLQ | `KafkaConsumerPipelineTest.schemaViolation_missingRequiredField_goesToDlt`, `businessRuleViolation_goesToDlt` |
+| poison не блокирует остальные события (та же партиция!) | E2E `invalidJsonPoison_goesToDlt_andDoesNotBlockSamePartition` (valid-событие за poison'ом с той же key обработано) |
+| bounded retry → DLQ (RETRY_EXHAUSTED) | `KafkaConsumerPipelineTest.transient_retriesExhausted_goesToDltAfterMaxAttempts`; E2E `replayFromDlt...` (шлюз down) |
+| non-retryable → сразу DLQ | `KafkaConsumerPipelineTest.nonRetryable_goesToDltImmediately` |
+| после DLQ replay событие обработалось один раз | E2E `replayFromDlt_processedOnce_secondReplayCreatesNoDuplicates` (шаг 2) |
+| повторный replay — без дублей | E2E там же (шаг 3): один платёж, один маркер, один PaymentCompleted |
+| запись остаётся в DLQ (append-only) | E2E там же (шаг 4): size не уменьшился |
+| DLT недоступна → no ack, затем drop + ack (партиция живёт) | `KafkaConsumerPipelineTest.dltPublishFails_...`; `KafkaPaymentsEventsListenerTest.dltPublishFailsBeyondLimit_recordDroppedAndAcked_partitionKeepsMoving` |
+| метрики отражают DLQ и replay | `KafkaConsumerPipelineTest.dlqMetrics_errorRate_andDuplicates`; E2E (GET `/internal/dlq/metrics` в каждом сценарии) |
+
+### Команды проверки
+
+```bash
+cd /d/study/MQ
+
+# весь проект (unit; E2E Testcontainers пропускаются без Docker)
+mvn clean test
+
+# только новые unit-тесты конвейера
+mvn -pl common test -Dtest='KafkaConsumerPipelineTest,EventValidationTest'
+
+# E2E DLQ/replay (нужен Docker)
+mvn -pl payment-service test -Dtest=DlqReplayIntegrationTest
+```
+
+### Проверка руками (Docker Compose)
+
+```bash
+# 1) Поднимаем стек и создаём заказ (happy path — как в этапе 8).
+#
+# 2) Poison в orders.events (не JSON, тип OrderCreated):
+#    key: <orderId-UUID>, header x-event-type: OrderCreated, value: {broken
+#    -> orders.events.dlt получает запись (x-dl-reason: INVALID_JSON: ...),
+#       другие заказы в это время обрабатываются.
+#
+# 3) Unknown type:
+#      header x-event-type: MysteryEvent, value: {}
+#    -> UNKNOWN_EVENT_TYPE в DLT.
+#
+# 4) Transient + replay:
+#    curl -X POST http://localhost:8081/internal/simulator/fail-all
+#    создаём заказ -> событие уходит в DLT (RETRY_EXHAUSTED), платежа нет.
+#    curl -X DELETE http://localhost:8081/internal/simulator/fail-all
+#    curl http://localhost:8081/internal/dlq/orders.events.dlt            # найти eventId
+#    curl -X POST http://localhost:8081/internal/dlq/orders.events.dlt/replay \
+#         -d '{"eventIds":["<eventId>"]}' -H 'Content-Type: application/json'
+#    -> платёж создан, заказ пошёл дальше. Повторить тот же replay:
+#    изменений нет (один платёж, один маркер, один PaymentCompleted).
+#
+# 5) Метрики:
+#    curl http://localhost:8081/internal/dlq/metrics
+```
+
+### Ограничения этапа 8C (осознанно НЕ сделано)
+
+- **DLQ — это Kafka-топик**, а не БД: нет запросов «все записи с причиной
+  X за сутки», только list последних N (до 200) + size. Для больших
+  объёмов нужен экспорт DLQ в хранилище.
+- **Replay не умеет «лечить» тело**: битый JSON не починить
+  перепубликацией (это и показано сценарием оператора); редактирование
+  записи в DLQ — за рамками (в реальном мире: инструмент с пересборкой
+  сообщения).
+- **Нет автоматического replay** по расписанию/условию — только явный
+  операторский вызов (осознанно: авто-replay «всего из DLQ» — антипаттерн).
+- **`replayed`-флаг в списке DLQ** — in-memory на время жизни процесса
+  (UX-пометка, сбрасывается при рестарте); безопасность replay НЕ зависит
+  от него — только от идемпотентности consumer'ов.
+- **Drop при недоступной DLQ** (`mq.dlq.dropped`) — осознанный trade-off
+  (см. выше); в проде такой drop должен быть критическим алертом.
+- Метрики — Micrometer в `MeterRegistry` (по умолчанию
+  `SimpleMeterRegistry`); вывоз в Prometheus/Grafana — этап 9.
+
+### Критерии завершения этапа 8C
+
+- [x] Одно некорректное сообщение не блокирует остальные события (E2E:
+      valid-событие за poison'ом с той же key/partition обработано).
+- [x] Все пять классов poison обработаны: invalid JSON, unknown
+      eventType, schema violation, business rule violation, repeated
+      processing failure (bounded retry -> RETRY_EXHAUSTED); non-retryable
+      и unexpected — сразу DLQ.
+- [x] После ограниченного числа попыток сообщение в DLQ; DLQ
+      (`*.events.dlt`) отделена от основных топиков и не блокирует их;
+      ack оригинала — после подтверждения записи в DLT.
+- [x] Защита от недоступной DLQ: no-ack -> redelivery, затем drop + ack
+      + метрика `mq.dlq.dropped` после лимита неудач (партиция живёт).
+- [x] Безопасный replay: REST (список / точечный / все / метрики);
+      replay не создаёт дублей и повторных компенсаций (E2E: два replay
+      одного eventId -> один платёж, один маркер, один PaymentCompleted);
+      запись остаётся в DLQ (append-only, аудит).
+- [x] Метрики: размер DLQ (gauge), error rate, количество replay
+      (операции/сообщения), повторно обработанные (DUPLICATE), drop'ы.
+- [x] README: что такое poison message, почему нельзя бесконечно
+      requeue, когда сообщение попадает в DLQ (таблица причин), как
+      безопасно replay, риски replay.
+- [x] Тесты: invalid JSON → DLQ; unknown eventType → DLQ; poison не
+      блокирует поток; после replay событие обработано один раз; повторный
+      replay — без дублей; метрики отражают DLQ; DLT-down сценарии.
+- [x] Регрессия этапов 1-8B зелёная; без Docker-демона E2E-тесты
       корректно пропускаются.

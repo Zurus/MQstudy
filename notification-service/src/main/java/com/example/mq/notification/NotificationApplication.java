@@ -17,7 +17,7 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
  *       auto-ack, ошибки логируются и не мешают другим consumer'ам.</li>
  * </ul>
  */
-@SpringBootApplication
+@SpringBootApplication(excludeName = "org.springframework.boot.autoconfigure.kafka.KafkaAdminAutoConfiguration")
 public class NotificationApplication {
 
     public static void main(String[] args) {

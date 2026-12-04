@@ -2,7 +2,12 @@ package com.example.mq.order.events;
 
 import com.example.mq.common.KafkaConstants;
 import com.example.mq.common.MqProperties;
+import com.example.mq.common.dlq.DlqMetrics;
+import com.example.mq.common.dlq.DlqReplayer;
+import com.example.mq.common.dlq.KafkaConsumerPipeline;
+import com.example.mq.common.dlq.KafkaDlqConfig;
 import com.example.mq.order.outbox.OutboxProperties;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.producer.ProducerConfig;
@@ -13,6 +18,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Import;
 import org.springframework.kafka.annotation.EnableKafka;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
 import org.springframework.kafka.config.KafkaListenerContainerFactory;
@@ -51,6 +57,10 @@ import java.util.Map;
 // Этап 7: MqProperties здесь, а не только в RabbitConfig — в Kafka-режиме
 // RabbitConfig выключен, а MqProperties нужен и Kafka-publisher'у/relay'ю.
 @EnableConfigurationProperties({MqProperties.class, OutboxProperties.class})
+// Этап 8C: общая DLQ-поддержка (метрики + replay-контроллер из common);
+// order-service — consumer для ДВУХ тописов (payments.events, inventory.events),
+// поэтому два DlqReplayer'а (по одному на DLT-топик).
+@Import(KafkaDlqConfig.class)
 public class KafkaConfig {
 
     static final int EVENTS_PARTITIONS = 3;
@@ -155,5 +165,53 @@ public class KafkaConfig {
         // Ручной ack: коммит offset только явным Acknowledgment.acknowledge()
         factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL);
         return factory;
+    }
+
+    // ==================== Этап 8C: DLQ pipeline + replay ====================
+
+    /**
+     * Одна общая линия обработки для всех listener'ов order-service.
+     * ДLT-топик задаётся на каждом вызове pipeline.toDlt? Нет: pipeline
+     * привязан к одному DLT, поэтому — два bean'а pipeline (по топикам),
+     * listener берёт свой через имя.
+     */
+    @Bean
+    public KafkaConsumerPipeline paymentsEventsPipeline(KafkaTemplate<String, String> kafka,
+                                                        MqProperties properties,
+                                                        DlqMetrics metrics) {
+        return new KafkaConsumerPipeline(kafka, properties, metrics,
+                KafkaConstants.PAYMENTS_EVENTS_DLT);
+    }
+
+    @Bean
+    public KafkaConsumerPipeline inventoryEventsPipeline(KafkaTemplate<String, String> kafka,
+                                                         MqProperties properties,
+                                                         DlqMetrics metrics) {
+        return new KafkaConsumerPipeline(kafka, properties, metrics,
+                KafkaConstants.INVENTORY_EVENTS_DLT);
+    }
+
+    /** Инспекция/replay DLT payments.events.dlt. */
+    @Bean(destroyMethod = "close")
+    public DlqReplayer paymentsEventsDltReplayer(
+            @Value("${spring.kafka.bootstrap-servers}") String bootstrapServers,
+            KafkaTemplate<String, String> kafka,
+            DlqMetrics metrics,
+            ObjectMapper objectMapper,
+            MqProperties properties) {
+        return new DlqReplayer(bootstrapServers, KafkaConstants.PAYMENTS_EVENTS_DLT, kafka,
+                metrics, objectMapper, properties.getConfirmTimeout());
+    }
+
+    /** Инспекция/replay DLT inventory.events.dlt. */
+    @Bean(destroyMethod = "close")
+    public DlqReplayer inventoryEventsDltReplayer(
+            @Value("${spring.kafka.bootstrap-servers}") String bootstrapServers,
+            KafkaTemplate<String, String> kafka,
+            DlqMetrics metrics,
+            ObjectMapper objectMapper,
+            MqProperties properties) {
+        return new DlqReplayer(bootstrapServers, KafkaConstants.INVENTORY_EVENTS_DLT, kafka,
+                metrics, objectMapper, properties.getConfirmTimeout());
     }
 }

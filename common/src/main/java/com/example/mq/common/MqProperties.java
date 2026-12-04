@@ -24,6 +24,9 @@ public class MqProperties {
 
     private final Retry retry = new Retry();
 
+    /** Этап 8C: поведение dead-letter path. */
+    private final Dlt dlt = new Dlt();
+
     public Duration getConfirmTimeout() {
         return confirmTimeout;
     }
@@ -34,6 +37,10 @@ public class MqProperties {
 
     public Retry getRetry() {
         return retry;
+    }
+
+    public Dlt getDlt() {
+        return dlt;
     }
 
     public static class Retry {
@@ -67,6 +74,29 @@ public class MqProperties {
         public long backoffMillis(int attempt) {
             int shift = Math.max(0, Math.min(attempt, 20));
             return backoffBase.toMillis() << shift;
+        }
+    }
+
+    /**
+     * Этап 8C: dead-letter path. Если публикация В DLT сама падает (DLT-топик
+     * недоступен), оригинал НЕ ack'ится и брокер доставит его ещё раз. Но это
+     * нельзя повторять бесконечно — тогда одна запись заблокирует партицию
+     * навсегда (head-of-line). Поэтому после {@code maxPublishFailures} неудачных
+     * попыток отправить в DLT сообщение СБРАСЫВАЕТСЯ (ack + loud error log +
+     * метрика dropped): партиция продолжает движение, инцидент виден по логам
+     * и метрикам. Trade-off (потеря vs блокировка) — в README «Этап 8C».
+     */
+    public static class Dlt {
+
+        /** Сколько раз можно неудачно пробовать отправить сообщение в DLT. */
+        private int maxPublishFailures = 3;
+
+        public int getMaxPublishFailures() {
+            return maxPublishFailures;
+        }
+
+        public void setMaxPublishFailures(int maxPublishFailures) {
+            this.maxPublishFailures = maxPublishFailures;
         }
     }
 }

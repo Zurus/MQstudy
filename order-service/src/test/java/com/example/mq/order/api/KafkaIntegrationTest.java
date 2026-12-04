@@ -315,11 +315,11 @@ class KafkaIntegrationTest {
 
             String orderId = createOrder("kafka-transient-" + UUID.randomUUID(), "600.00");
 
-            // DLT: сообщение с причиной «transient-retries-exhausted», key = orderId
+            // DLT: сообщение с причиной «RETRY_EXHAUSTED: ...», key = orderId
             ConsumerRecord<String, String> dead = awaitRecordInDlt(
                     KafkaConstants.ORDERS_EVENTS_DLT, orderId);
             String reason = headerValue(dead, KafkaConstants.DL_REASON_HEADER);
-            assertThat(reason).startsWith("transient-retries-exhausted");
+            assertThat(reason).startsWith("RETRY_EXHAUSTED:");
             assertThat(headerValue(dead, KafkaConstants.DL_SOURCE_TOPIC_HEADER))
                     .isEqualTo(KafkaConstants.ORDERS_EVENTS_TOPIC);
 
@@ -350,7 +350,7 @@ class KafkaIntegrationTest {
             ConsumerRecord<String, String> dead = awaitRecordInDlt(
                     KafkaConstants.ORDERS_EVENTS_DLT, orderId);
             assertThat(headerValue(dead, KafkaConstants.DL_REASON_HEADER))
-                    .startsWith("non-retryable");
+                    .startsWith("NON_RETRYABLE:");
             assertThat(paymentStatus(orderId)).isEqualTo("FAILED");
             assertThat(orderStatus(orderId)).isEqualTo("CREATED");
         } finally {

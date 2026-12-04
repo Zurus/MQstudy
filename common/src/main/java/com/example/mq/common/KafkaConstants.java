@@ -89,6 +89,28 @@ public final class KafkaConstants {
     /** Заголовок DLT: причина, почему сообщение попало в DLT. */
     public static final String DL_REASON_HEADER = "x-dl-reason";
 
+    /**
+     * Полный словарь типов событий системы (этап 8C): все типы, которые
+     * может поставить любой producer. Consumer различает три случая:
+     * <ul>
+     *   <li>тип мне известен и нужен -> обработка;</li>
+     *   <li>тип известен (есть в словаре), но НЕ для меня (полиглотный
+     *       топик) -> skip (ack), это нормально;</li>
+     *   <li>тип НЕ в словаре (unknown) -> DLT (UNKNOWN_EVENT_TYPE): кто-то
+     *       публикует то, что старые consumer'ы не понимают, — событие
+     *       нельзя молча выбрасывать (см. README «Этап 8C»).</li>
+     * </ul>
+     */
+    public static final java.util.Set<String> KNOWN_EVENT_TYPES = java.util.Set.of(
+            EVENT_ORDER_CREATED, EVENT_ORDER_PAID, EVENT_ORDER_CANCELLED,
+            EVENT_ORDER_FAILED, EVENT_PAYMENT_COMPLETED, EVENT_PAYMENT_REFUNDED,
+            EVENT_INVENTORY_RESERVED, EVENT_INVENTORY_FAILED);
+
+    /** Этап 8C: true, если тип есть в общем словаре событий. */
+    public static boolean isKnownEventType(String type) {
+        return type != null && !type.isBlank() && KNOWN_EVENT_TYPES.contains(type);
+    }
+
     private KafkaConstants() {
     }
 }

@@ -1,6 +1,12 @@
 package com.example.mq.inventory.events;
 
+import com.example.mq.common.KafkaConstants;
 import com.example.mq.common.MqProperties;
+import com.example.mq.common.dlq.DlqMetrics;
+import com.example.mq.common.dlq.DlqReplayer;
+import com.example.mq.common.dlq.KafkaConsumerPipeline;
+import com.example.mq.common.dlq.KafkaDlqConfig;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.common.serialization.StringDeserializer;
@@ -10,6 +16,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Import;
 import org.springframework.kafka.annotation.EnableKafka;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
 import org.springframework.kafka.core.ConsumerFactory;
@@ -52,6 +59,9 @@ import java.util.Map;
 // режиме RabbitConfig выключен, а MqProperties нужен Kafka-listener'у
 // (in-memory retry) и publisher'у (acks=all, таймаут).
 @EnableConfigurationProperties(MqProperties.class)
+// Этап 8C: общая DLQ-поддержка (метрики + replay-контроллер из common);
+// DlqReplayer для DLT этого сервиса — бён ниже.
+@Import(KafkaDlqConfig.class)
 public class KafkaConfig {
 
     @Bean
@@ -104,5 +114,32 @@ public class KafkaConfig {
         // Ручной ack: коммит offset только явным Acknowledgment.acknowledge()
         factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL);
         return factory;
+    }
+
+    // ==================== Этап 8C: DLQ pipeline + replay ====================
+
+    /**
+     * Общая линия обработки Kafka-сообщения (poison/DLQ/bounded retry);
+     * DLT — {@code payments.events.dlt} (единственный consumer inventory-
+     * service читает payments.events).
+     */
+    @Bean
+    public KafkaConsumerPipeline kafkaConsumerPipeline(KafkaTemplate<String, String> kafka,
+                                                       MqProperties properties,
+                                                       DlqMetrics metrics) {
+        return new KafkaConsumerPipeline(kafka, properties, metrics,
+                KafkaConstants.PAYMENTS_EVENTS_DLT);
+    }
+
+    /** Инспекция/replay DLT payments.events.dlt (см. DlqReplayer). */
+    @Bean(destroyMethod = "close")
+    public DlqReplayer paymentsEventsDltReplayer(
+            @Value("${spring.kafka.bootstrap-servers}") String bootstrapServers,
+            KafkaTemplate<String, String> kafka,
+            DlqMetrics metrics,
+            ObjectMapper objectMapper,
+            MqProperties properties) {
+        return new DlqReplayer(bootstrapServers, KafkaConstants.PAYMENTS_EVENTS_DLT, kafka,
+                metrics, objectMapper, properties.getConfirmTimeout());
     }
 }
