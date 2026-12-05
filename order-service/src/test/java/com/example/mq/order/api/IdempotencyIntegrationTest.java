@@ -19,6 +19,8 @@ import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.producer.ProducerRecord;
+
+import java.nio.charset.StandardCharsets;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.junit.jupiter.api.AfterAll;
@@ -197,7 +199,7 @@ class IdempotencyIntegrationTest {
         String orderId = UUID.randomUUID().toString();
         String value = JSON.writeValueAsString(newOrderCreated(orderId));
 
-        send(KafkaConstants.ORDERS_EVENTS_TOPIC, orderId, value);
+        send(KafkaConstants.ORDERS_EVENTS_TOPIC, orderId, value, KafkaConstants.EVENT_ORDER_CREATED);
 
         await().atMost(30, TimeUnit.SECONDS).pollInterval(300, TimeUnit.MILLISECONDS)
                 .until(() -> "COMPLETED".equals(paymentStatus(orderId)));
@@ -218,7 +220,7 @@ class IdempotencyIntegrationTest {
         String value = JSON.writeValueAsString(newOrderCreated(orderId));
 
         for (int i = 0; i < 3; i++) {
-            send(KafkaConstants.ORDERS_EVENTS_TOPIC, orderId, value);
+            send(KafkaConstants.ORDERS_EVENTS_TOPIC, orderId, value, KafkaConstants.EVENT_ORDER_CREATED);
         }
 
         await().atMost(30, TimeUnit.SECONDS).pollInterval(300, TimeUnit.MILLISECONDS)
@@ -272,7 +274,7 @@ class IdempotencyIntegrationTest {
         // оригинал PaymentCompleted из topics — те же байты, тот же eventId
         String value = firstRecordValue(KafkaConstants.PAYMENTS_EVENTS_TOPIC, orderId);
         for (int i = 0; i < 3; i++) {
-            send(KafkaConstants.PAYMENTS_EVENTS_TOPIC, orderId, value);
+            send(KafkaConstants.PAYMENTS_EVENTS_TOPIC, orderId, value, KafkaConstants.EVENT_PAYMENT_COMPLETED);
         }
 
         // все четыре записи (1 оригинал + 3 дубля) уже в топике
@@ -303,7 +305,7 @@ class IdempotencyIntegrationTest {
         try {
             String orderId = UUID.randomUUID().toString();
             String value = JSON.writeValueAsString(newOrderCreated(orderId));
-            send(KafkaConstants.ORDERS_EVENTS_TOPIC, orderId, value);
+            send(KafkaConstants.ORDERS_EVENTS_TOPIC, orderId, value, KafkaConstants.EVENT_ORDER_CREATED);
 
             await().atMost(30, TimeUnit.SECONDS).pollInterval(300, TimeUnit.MILLISECONDS)
                     .until(() -> "COMPLETED".equals(paymentStatus(orderId)));
@@ -333,7 +335,7 @@ class IdempotencyIntegrationTest {
         try {
             String orderId = UUID.randomUUID().toString();
             String value = JSON.writeValueAsString(newOrderCreated(orderId));
-            send(KafkaConstants.ORDERS_EVENTS_TOPIC, orderId, value);
+            send(KafkaConstants.ORDERS_EVENTS_TOPIC, orderId, value, KafkaConstants.EVENT_ORDER_CREATED);
 
             await().atMost(30, TimeUnit.SECONDS).pollInterval(300, TimeUnit.MILLISECONDS)
                     .until(() -> "COMPLETED".equals(paymentStatus(orderId)));
@@ -449,13 +451,23 @@ class IdempotencyIntegrationTest {
     // ============================ ХЕЛПЕРЫ ============================
 
     private OrderCreatedEvent newOrderCreated(String orderId) {
-        return new OrderCreatedEvent(UUID.randomUUID(), UUID.fromString(orderId),
-                "cust-idemp", new BigDecimal("100.00"), "product-1", 1,
+        // Этап 8D: 10-аргументный конструктор (+eventVersion, +channel);
+        // v2 — с товаром/количеством, без channel (опционально)
+        return new OrderCreatedEvent(UUID.randomUUID(), 2, UUID.fromString(orderId),
+                "cust-idemp", new BigDecimal("100.00"), "product-1", 1, null,
                 Instant.now(), "corr-idemp");
     }
 
-    private void send(String topic, String key, String value) throws Exception {
-        kafkaTemplate.send(new ProducerRecord<>(topic, key, value))
+    /**
+     * Сырая запись в топик. Этап 8D: consumer диспетизирует по заголовку
+     * x-event-type — без него запись ушла бы в DLT (UNKNOWN_EVENT_TYPE),
+     * поэтому тип события передаётся явно.
+     */
+    private void send(String topic, String key, String value, String eventType) throws Exception {
+        ProducerRecord<String, String> rec = new ProducerRecord<>(topic, key, value);
+        rec.headers().add(KafkaConstants.EVENT_TYPE_HEADER,
+                eventType.getBytes(StandardCharsets.UTF_8));
+        kafkaTemplate.send(rec)
                 .get(15, TimeUnit.SECONDS);
     }
 

@@ -1,5 +1,7 @@
 package com.example.mq.common;
 
+import com.example.mq.common.EventEnvelopeCodec.HasEventMeta;
+
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.UUID;
@@ -13,32 +15,47 @@ import java.util.UUID;
  * идентификатор проходит весь путь сценария.
  *
  * productId/quantity (этап 8): перенос из OrderCreatedEvent — inventory-service
- * резервирует именно ЭТОТ товар в этом количестве (в RabbitMQ-режиме этапа 4
- * inventory читал OrderCreated напрямую; в Kafka-сценарии оплата предшествует
- * резерву, и «что резервировать» событие платежа обязано знать само).
+ * резервирует именно ЭТОТ товар в этом количестве.
+ *
+ * <p>Версии схемы payload'а (этап 8D):
+ * <ul>
+ *   <li><b>v1</b> (этапы 3-7): paymentId, orderId, amount;</li>
+ *   <li><b>v2</b> (этап 8): + productId, quantity.</li>
+ * </ul>
  */
 public record PaymentCompletedEvent(
         UUID eventId,
+        Integer eventVersion,
         UUID paymentId,
         UUID orderId,
         BigDecimal amount,
         String productId,
         Integer quantity,
         Instant occurredAt,
-        String correlationId) {
+        String correlationId) implements HasEventMeta {
+
+    /** Текущая версия схемы (этап 8: +productId/quantity). */
+    public static final int CURRENT_VERSION = 2;
 
     /** Этап 8: канонический конструктор — с товаром и количеством. */
     public static PaymentCompletedEvent forPayment(UUID paymentId, UUID orderId,
                                                    BigDecimal amount, String productId,
                                                    Integer quantity, String correlationId) {
-        return new PaymentCompletedEvent(UUID.randomUUID(), paymentId, orderId, amount,
+        return new PaymentCompletedEvent(UUID.randomUUID(), CURRENT_VERSION,
+                paymentId, orderId, amount,
                 productId, quantity == null ? 1 : quantity,
                 Instant.now(), correlationId);
     }
 
-    /** Наследие этапов 3-7: без productId/quantity. */
+    /**
+     * Наследие этапов 3-7 (v1: без productId/quantity). Consumer принимает
+     * диапазон [1, current] — старые сообщения обрабатываются так же,
+     * как текущие (backward compatibility, этап 8D).
+     */
     public static PaymentCompletedEvent forPayment(UUID paymentId, UUID orderId,
                                                    BigDecimal amount, String correlationId) {
-        return forPayment(paymentId, orderId, amount, null, null, correlationId);
+        return new PaymentCompletedEvent(UUID.randomUUID(), 1,
+                paymentId, orderId, amount, null, null,
+                Instant.now(), correlationId);
     }
 }

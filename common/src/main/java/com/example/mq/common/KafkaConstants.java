@@ -77,6 +77,8 @@ public final class KafkaConstants {
     public static final String EVENT_ORDER_CREATED = "OrderCreated";
     public static final String EVENT_ORDER_PAID = "OrderPaid";
     public static final String EVENT_ORDER_CANCELLED = "OrderCancelled";
+    /** Этап 8D: НОВЫЙ тип — подтверждение заказа (saga завершена успешно). */
+    public static final String EVENT_ORDER_CONFIRMED = "OrderConfirmed";
     public static final String EVENT_ORDER_FAILED = "OrderFailed";
     public static final String EVENT_PAYMENT_COMPLETED = "PaymentCompleted";
     public static final String EVENT_PAYMENT_REFUNDED = "PaymentRefunded";
@@ -103,10 +105,12 @@ public final class KafkaConstants {
      */
     public static final java.util.Set<String> KNOWN_EVENT_TYPES = java.util.Set.of(
             EVENT_ORDER_CREATED, EVENT_ORDER_PAID, EVENT_ORDER_CANCELLED,
-            EVENT_ORDER_FAILED, EVENT_PAYMENT_COMPLETED, EVENT_PAYMENT_REFUNDED,
-            EVENT_INVENTORY_RESERVED, EVENT_INVENTORY_FAILED);
+            EVENT_ORDER_CONFIRMED, EVENT_ORDER_FAILED, EVENT_PAYMENT_COMPLETED,
+            EVENT_PAYMENT_REFUNDED, EVENT_INVENTORY_RESERVED, EVENT_INVENTORY_FAILED);
 
-    /** Этап 8C: true, если тип есть в общем словаре событий. */
+    /** Этап 8C/8D: true, если тип есть в общем словаре событий.
+     *  (8D: +OrderConfirmed — новые consumer'ы тип знают; запущенные ДО 8D
+     *   нет — у них запись пойдёт в DLT как UNKNOWN_EVENT_TYPE.) */
     public static boolean isKnownEventType(String type) {
         return type != null && !type.isBlank() && KNOWN_EVENT_TYPES.contains(type);
     }

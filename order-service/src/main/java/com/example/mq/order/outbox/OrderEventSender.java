@@ -1,6 +1,7 @@
 package com.example.mq.order.outbox;
 
 import com.example.mq.common.OrderCancelledEvent;
+import com.example.mq.common.OrderConfirmedEvent;
 import com.example.mq.common.OrderCreatedEvent;
 import com.example.mq.common.OrderFailedEvent;
 import com.example.mq.common.OrderPaidEvent;
@@ -32,4 +33,7 @@ public interface OrderEventSender {
 
     /** Этап 8: saga упала до оплаты — функциональных потребителей нет. */
     void send(OrderFailedEvent event);
+
+    /** Этап 8D: новый тип события (OrderConfirmed, v1). */
+    void send(OrderConfirmedEvent event);
 }

@@ -16,7 +16,7 @@ partitions/keys/consumer groups, идемпотентность, saga, набл�
 | **5** | **Apache Kafka: topics, partitions, key=orderId, consumer groups, manual offsets, DLT (профиль `kafka`, параллельно с RabbitMQ)** | ✅ |
 | **6** | **Идемпотентность в БД: маркер eventId (маркер + бизнес-операция в одной транзакции), три уровня защиты (consumer / business / DB-unique)** | ✅ |
 | **7** | **Transactional outbox (Kafka-режим: событие пишется в outbox в той же транзакции, что и заказ; relay публикует из outbox в Kafka, retry + backoff + FAILED)** | ✅ |
-| **8** | **Saga с компенсациями (choreography на Kafka: order + payment + inventory, заказ CONFIRMED / компенсация до CANCELLED) + 8B — конкурентная обработка и идемпотентность + 8C — poison messages, DLQ и безопасный replay** | ✅ **текущий** |
+| **8** | **Saga с компенсациями (choreography на Kafka: order + payment + inventory, заказ CONFIRMED / компенсация до CANCELLED) + 8B — конкурентная обработка и идемпотентность + 8C — poison messages, DLQ и безопасный replay + 8D — контракт и версионирование событий + 8E — backpressure, конкурентность и нагрузочное тестирование** | ✅ **текущий** |
 | 9 | Наблюдаемость: Micrometer, Prometheus, Grafana | ⏳ |
 | 10 | (опц.) финальная полировка | ⏳ |
 
@@ -2700,3 +2700,618 @@ mvn -pl payment-service test -Dtest=DlqReplayIntegrationTest
       replay — без дублей; метрики отражают DLQ; DLT-down сценарии.
 - [x] Регрессия этапов 1-8B зелёная; без Docker-демона E2E-тесты
       корректно пропускаются.
+
+## Этап 8D: контракт и версионирование событий (event contract and versioning)
+
+Этапы 5–8C жили в мире «слабого» контракта: JSON-тело + заголовок
+`x-event-type`, а схема события — в классе consumer'а, который компилировался
+вместе с producer'ом (общий модуль `common`). Это удобно в монорепозитории,
+но у такого контракта нет ответа на главный вопрос распределённых событий:
+
+> **Производитель уже опубликовал событие новой формы, а часть consumer'ов
+> ещё работает на старом коде. Что произойдёт?**
+
+Этап 8D делает контракт явным: у каждого события есть **конверт**
+(`eventId`, `eventType`, `eventVersion`, `occurredAt`, `correlationId`,
+`payload`) и **версия схемы payload'а**, а consumer принимает **диапазон**
+версий, а не одну «запечённую» форму.
+
+### Конверт события (EventEnvelope)
+
+Каждое сообщение в Kafka-топиках теперь имеет ОДНУ структуру:
+
+```json
+{
+  "eventId": "6f0b1c2e-...",          // уникальный id события (идемпотентность, этап 6)
+  "eventType": "OrderCreated",        // тип события; ДОЛЖЕН совпадать с x-event-type
+  "eventVersion": 3,                  // версия СХЕМЫ payload'а (не «номер события»)
+  "occurredAt": "2026-12-05T10:00:00Z", // когда событие произошло (ISO-8601)
+  "correlationId": "corr-42",         // сквозной id сценария (опционально)
+  "payload": {                        // ДАННЫЕ события — здесь и только здесь
+    "orderId": "11111111-...",
+    "customerId": "customer-1",
+    "amount": 123.45,
+    "productId": "product-1",
+    "quantity": 2,
+    "channel": "web"
+  }
+}
+```
+
+| Поле конверта | Обязательность | Зачем |
+|---|---|---|
+| `eventId` | да | идемпотентность (этап 6), диагностика, replay (8C) |
+| `eventType` | да | дублирует заголовок `x-event-type` как самопроверку (несовпадение → DLQ) |
+| `eventVersion` | да (у нового producer'а) | версия схемы payload'а — сердце версионирования |
+| `occurredAt` | да | «когда случилось» ≠ «когда доставлено»; порядок/аналитика |
+| `correlationId` | нет | трассировка сценария через сервисы |
+| `payload` | да | данные события — схема конкретного `eventType` |
+
+Схема события (поля payload'а) **не смешивается** с конвертом: поля конверта
+одинаковы для всех типов, payload — уникален для каждого `eventType`.
+Кодирование/декодирование — `EventEnvelopeCodec` (common):
+`encode()` у producer'а, `decode()` → `validateEnvelope()` → `toEvent()`
+у consumer'а.
+
+### Версии событий (eventVersion)
+
+`eventVersion` — это **версия схемы payload'а** (как мажорные версии API),
+а не счётчик событий. Consumer «знает», какие версии он умеет читать, —
+это **диапазон** `[oldest, current]`, описанный в реестре контрактов
+`EventContracts` (common):
+
+| eventType | Поддерживаемый диапазон | Что было в версиях |
+|---|---|---|
+| `OrderCreated` | 1..3 | v1: orderId, customerId, amount; v2: + productId, quantity; v3: + **channel (опционально)** |
+| `PaymentCompleted` | 1..2 | v1: paymentId, orderId, amount; v2: + productId, quantity |
+| `InventoryReserved` | 1..2 | v1: orderId; v2: + productId, quantity |
+| `OrderPaid`, `OrderCancelled`, `OrderConfirmed`, `OrderFailed`, `PaymentRefunded`, `InventoryFailed` | 1..1 | первая (и пока единственная) версия |
+
+Правила классификации входящей версии (`EventContracts.versionStatus`):
+
+- версия **в диапазоне** → `SUPPORTED` — обрабатываем;
+- версия **вне диапазона** (старше `oldest` или «из будущего» `> current`)
+  → `UNSUPPORTED` — **reject**: сразу DLQ с причиной
+  `UNSUPPORTED_EVENT_VERSION`, без retry (повтор той же записи ничего не
+  изменит), с громким ERROR-логом: `OrderCreated eventVersion=99
+  (supported 1..3)`;
+- неизвестный `eventType` → `UNKNOWN_TYPE` — DLQ (этап 8C) — так старые
+  consumer'ы «видят», что новый тип появился, а не молча проглатывают его;
+- `eventVersion` **отсутствует** (записи эпохи 5–8C) → трактуем как
+  старейшую версию — backward compatibility.
+
+### Backward compatibility: что разрешено
+
+Три способа эволюции, которые НЕ ломают существующих consumer'ов:
+
+1. **Добавить ОПЦИОНАЛЬНОЕ поле** (и поднять `eventVersion`).
+   Пример: `OrderCreated` v2 → v3, поле `channel`. Consumer v1/v2 читает
+   сообщение v3 без изменений: отсутствующего в его схеме поля просто нет,
+   новых обязательных требований не появилось, `eventVersion=3` внутри
+   принятого диапазона. Правило: «новый producer может ПИСАТЬ больше,
+   старый consumer — ЧИТАТЬ не меньше».
+2. **Добавить НОВЫЙ `eventType`**.
+   Пример: `OrderConfirmed` (v1) — фиксация happy path saga. Старые
+   consumer'ы не знают этот тип и отправляют его в DLQ как
+   `UNKNOWN_EVENT_TYPE` — это **не сбой** для них (их собственные типы
+   обрабатываются как раньше), а сигнал оператору «появился новый тип —
+   обновите consumer'ы».
+3. **Добавить НОВУЮ `eventVersion`** в рамках пункта 1: consumer
+   принимает диапазон `[oldest, current]`, поэтому сообщения старой версии
+   (включая уже лежащие в топиках и DLQ) продолжают обрабатываться.
+   Временна́я картина: producer'ы и consumer'ы обновляются НЕАТOMICНО —
+   в любой момент в потоке живут сообщения нескольких версий, и все
+   поддерживаются.
+
+**Дополнительная совместимость:** `EventEnvelopeCodec.decode()` понимает и
+новый конверт, и **старый плоский JSON** эпохи 5–8C (поля в теле, без
+`payload`). Записи, опубликованные «до» этапа 8D и ещё лежащие в топиках
+или DLT, consumer читает в legacy-режиме (`eventVersion` → старейшая
+поддерживаемая). После того как такие сообщения устареют, режим можно
+убрать осознанным breaking change'ом.
+
+### Почему нельзя «просто» поменять тип поля
+
+Сменить `amount: number` на `amount: string` (или `quantity: int` на
+`enum`, или переименовать/удалить поле) — **breaking change**, потому что:
+
+1. **Consumer'ы обновляются в разное время.** Producer уже публикует новую
+   форму, а часть consumer'ов ещё на старом коде. Старый consumer
+   десериализует новое тело в старый класс:
+   - `BigDecimal amount` vs `"123.45"` — Jackson либо упадёт
+     (SCHEMA_VIOLATION → DLQ → событие потеряно для бизнес-процесса),
+     либо «тихо» ошибётся (напр., string→int truncation);
+   - удалённое/переименованное поле → `null` → NPE в бизнес-логике или
+     нарушение обязательной проверки;
+   - а если старый consumer «случайно» прочитал — **тихая порча данных**
+     (хуже всего из трёх вариантов).
+2. **JSON без проверки схемы не защищает.** «Сообщение успешно
+   десериализовалось» в JSON ≠ «схемы совместимы»: неизвестные поля
+   игнорируются, отсутствующие становятся null — конфликт схем проявляется
+   не на границе, а внутри бизнес-логики.
+3. **Сообщения живут дольше деплоя.** Записи остаются в топиках (retention)
+   и в DLQ (8C) — их будут читать consumer'ы, запущенные ЧЕРЕЗ неделю после
+   деплоя producer'а.
+
+Если типу нужно «стать другим», корректные пути (все — breaking change
+с планом):
+
+- **новое поле рядом со старым** (`amount` → + `amountCents: long`),
+  dual read у consumer'ов, затем — выключение старого;
+- **новый eventType** (`OrderCreated` → `OrderCreatedV2`) с миграцией
+  consumer'ов;
+- **dual write** на переходный период.
+
+Поэтому правило этапа 8D: **поля только добавлять (опциональными),
+удалять/переименовать/менять типы — нельзя без стратегии breaking change.**
+
+### Как эволюционировать событие, не ломая consumer'ов (процедура)
+
+1. Добавить **опциональное** поле в класс схемы (record + `null`),
+   не трогая существующие поля.
+2. Поднять `CURRENT_VERSION` события на 1.
+3. Producer публикует события новой версии (конверт несёт
+   `eventVersion=N+1`).
+4. Проверить/расширить диапазон в `EventContracts`: `[oldest, current]`,
+   где `current = N+1`; `oldest` — версия, которую читает САМЫЙ СТАРЫЙ
+   consumer в проде (его НЕ трогаем — он принимает диапазон).
+5. Деплоить consumer'ов с новым классом схемы (они читают и N, и N+1).
+6. Только когда ВСЕ consumer'ы знают версию N+1, можно (осознанно, планом)
+   поднять `oldest` — старые сообщения перестанут приниматься
+   (`UNSUPPORTED_EVENT_VERSION` → DLQ). Шаг 6 — единственный момент, когда
+   «ломается» что-то старое, и он управляемый.
+
+### Обработка неизвестной версии: reject + DLQ + лог
+
+Полная проверка входящего сообщения — `KafkaConsumerPipeline.processVersioned`
+(общая для всех listener'ов, как и в 8C):
+
+```
+запись
+ |
+ v
+[1] x-event-type из словаря?                  нет -> DLQ UNKNOWN_EVENT_TYPE
+ v
+[2] конверт: JSON-объект, payload — объект    нет  -> DLQ INVALID_JSON
+ v
+[3] контракт конверта: eventId/occurredAt
+    обязательны, eventType == x-event-type    нарушение -> DLQ SCHEMA_VIOLATION
+ v
+[4] ВЕРСИЯ: eventVersion в [oldest, current]? нет  -> DLQ UNSUPPORTED_EVENT_VERSION
+                                                  (reject, без retry, ERROR-лог)
+ v
+[5] payload -> класс схемы текущей версии     не сходится -> DLQ SCHEMA_VIOLATION
+ v
+[6] схема (обязательные поля) / бизнес-правила  нарушение -> DLQ SCHEMA_/BUSINESS_...
+ v
+[7] бизнес-операция (handler) + bounded retry (8C) -> успех/DLQ
+```
+
+Ключевое отличие от retry-ошибок: **несовместимая версия — не сбой
+среды, а сбой контракта**. Повтор той же записи даст тот же результат,
+поэтому retry отсутствует: запись сразу уходит в DLQ, событие **отклоняется**,
+в логе — ERROR с поддерживаемым диапазоном; оператор видит в DLQ запись
+и причину `UNSUPPORTED_EVENT_VERSION: OrderCreated eventVersion=99
+(supported 1..3)`.
+
+### Тесты этапа 8D (contract tests)
+
+- **Producer публикует ожидаемую структуру** (`KafkaOrderEventPublisherTest`):
+  тело — ровно конверт из 6 полей, данные в `payload`, мета не продублирована,
+  `x-event-type` совпадает с `eventType`; новый тип `OrderConfirmed` — с v1.
+- **Consumer читает текущую версию** (`EventEnvelopeCodecTest`,
+  `KafkaConsumerPipelineTest`): `OrderCreated` v3 с `channel` обработан.
+- **Consumer читает предыдущую версию**: v2 без `channel` и v1 без товара
+  обработаны (диапазон [1, 3]); **legacy-плоский JSON** (5–8C) обработан.
+- **Старый consumer не сломан опциональным полем**: событие v3 с `channel`
+  читается без изменений классом схемы, у которого новых обязательных
+  требований нет (отсутствующее поле → `null`).
+- **Неизвестная версия → DLQ**: v99 и v0 → `UNSUPPORTED_EVENT_VERSION`,
+  без retry, ERROR-лог с диапазоном.
+- **Нарушение контракта → DLQ**: нет `eventId` / нет `occurredAt` /
+  `eventType` ≠ `x-event-type` → `SCHEMA_VIOLATION`; не-JSON и
+  `payload` не объект → `INVALID_JSON`.
+- **Registry контрактов** (`EventContractsTest`): диапазоны всех типов,
+  в-range/вне-range/null-версия/неизвестный тип.
+- **События несут `eventVersion`** (фабрики): v1-фабрика → 1,
+  v3-фабрика → 3; `OrderServiceTest`: создаётся заказ — событие с версией.
+
+### Критерии завершения этапа 8D
+
+- [x] Общий конверт `EventEnvelope` (eventId, eventType, eventVersion,
+      occurredAt, correlationId, payload) — `common`, используется
+      producer'ами (Kafka-режим: order/payment/inventory) и consumer'ами
+      (один `processVersioned` в общем пайплайне).
+- [x] `eventVersion` у ВСЕХ событий (record-поле + фабрики); текущие
+      версии и диапазоны `[oldest, current]` — в `EventContracts`.
+- [x] Backward-совместимая эволюция: добавление опционального поля
+      (`OrderCreated` v3: `channel`), новый `eventType` (`OrderConfirmed`
+      v1, публикуется по завершении happy path), новая `eventVersion`
+      (диапазон версий у consumer'а).
+- [x] Валидация входящих событий: конверт (обязательные поля,
+      согласованность типа) → версия по контракту → payload по схеме.
+- [x] Неизвестная/несовместимая версия: **reject** (без retry), DLQ
+      (`UNSUPPORTED_EVENT_VERSION`), громкий ERROR-лог с диапазоном.
+- [x] Старые плоские сообщения 5–8C читаются (legacy-режим decode) —
+      backward compatibility «в поле» (в топиках/DLQ).
+- [x] Contract-тесты: producer-структура; consumer читает текущую,
+      предыдущую, старейшую и legacy-версии; consumer отклоняет
+      несовместимую версию; нарушение контракта → DLQ; старый consumer
+      не сломан опциональным полем.
+- [x] README: конверт, версионирование, backward compatibility, почему
+      нельзя менять тип поля, процедура эволюции без сломанных consumer'ов.
+- [x] Регрессия этапов 1–8C зелёная (без Docker-демона E2E-тесты
+      корректно пропускаются; unit/JVM-интеграция — зелёные).
+
+### Ограничения этапа 8D (осознанно не сделано)
+
+- **RabbitMQ-режим** публикует события без конверта (плоский JSON):
+  версионирование введено в Kafka-пути (этапы 5–8C). Consumer'ы
+  notification/audit в обоих режимах читают события по имени полей —
+  опциональные поля их не ломают; полный конверт в RabbitMQ-режиме —
+  кандидат на этап 10.
+- **Нет schema-registry** (Avro/Protobuf/JSON Schema в Kafka Registry):
+  контракт enforced кодом (`EventContracts` + Jackson) и тестами, а не
+  брокером — осознанный выбор учебного масштаба (см. «Стек»).
+- **`oldest` не поднимается автоматически**: даже когда все consumer'ы
+  знают новую версию, старейшая остаётся поддерживаемой — сужение
+  диапазона только осознанным решением (см. процедура, шаг 6).
+- **Merging мета-полей при `toEvent`**: поля конверта «складываются» в
+  payload перед десериализацией (классы схем несут мета-поля в себе).
+  Альтернатива — отдельная обёртка-класс для payload — не усложняет
+  учебный сценарий.
+
+---
+
+## Этап 8E: backpressure, конкурентность и нагрузочное тестирование
+
+Этап 8C показал, что **битые** сообщения не должны вешать систему. Этап 8E
+отвечает на другой вопрос: что происходит, когда система **здоровая, но
+медленная** — и на неё обрушился большой поток. Медленный consumer не
+«ломает» очередь — он **накапливает** её. Задание этапа:
+
+1. искусственно замедлить `payment-service` (учебный «медленный consumer»);
+2. ограничить параллелизм consumer'а (prefetch / max.poll.records / concurrency);
+3. добавить метрики: processing time, queue depth, consumer lag,
+   active consumers, error rate, retry rate;
+4. нагрузочный сценарий: 1000 заказов → медленный payment-service →
+   остановка одного consumer'а → восстановление;
+5. показать: рост lag, rebalance, повторная доставка, отсутствие потерь
+   и дублей.
+
+### Метрики (Micrometer, actuator)
+
+Объект `ConsumerMetrics` (common, `com.example.mq.common.metrics`) создаётся
+НА СЕРВИС (тег `service` зафиксирован) и передаётся в пайплайны,
+listener'ы и sampler'ы:
+
+| Метрика | Тип | Теги | Что значит |
+|---|---|---|---|
+| `mq.consumer.process.time` | timer | service, event-type, result | время обработки ОДНОГО сообщения от получения до ack/DLT (включая bounded retry-задержки). result: success/error |
+| `mq.consumer.lag` | gauge | service, topic, partition | **Kafka consumer lag** = endOffset − committedOffset (для каждой партиции) |
+| `mq.queue.depth` | gauge | service, queue | **RabbitMQ**: ready-сообщений в очереди — аналог lag для AMQP |
+| `mq.consumer.active` | gauge | service | активные consumer'ы: потоки listener'а (Rabbit) или члены consumer group (Kafka) |
+| `mq.consumer.errors` | counter | service, type | ошибки обработки по типам (коды DLQ: retry_exhausted, non_retryable, schema_violation, poison, …) |
+| `mq.consumer.retries` | counter | service | повторные попытки (in-memory retry / перепубликация в retry-очередь) |
+| `mq.consumer.error.rate` | gauge | service | ошибок в минуту, скользящее окно 60с — «что происходит СЕЙЧАС» |
+| `mq.consumer.retry.rate` | gauge | service | retry-попыток в минуту, скользящее окно 60с |
+
+Два «семейства» источников:
+
+- **таймеры и счётчики** пишутся прямо в линии обработки —
+  `KafkaConsumerPipeline` (общий пайплайн, этап 8C) и
+  `OrderCreatedListener` (RabbitMQ-путь payment-service);
+- **gauge'и** (lag / queue depth / active consumers) заполняются
+  периодическими sampler'ами с интервалом `app.mq.metrics.sampler-interval`
+  (дефолт 15s):
+  - `KafkaLagSampler` — Admin API Kafka: `listOffsets(latest)` −
+    `listConsumerGroupOffsets` = lag; члены группы = active consumers;
+  - `RabbitConsumerSampler` — AMQP `channel.messageCount(queue)` (глубина)
+    и `SimpleMessageListenerContainer.getActiveConsumerCount()`.
+
+Почему rate-метрики отдельно от counter'ов: counter — «сколько всего с
+запуска», rate — «что происходит прямо сейчас». Спайк ошибок при сбое
+шлюза виден в `error.rate` мгновенно, а не после накопления totals.
+
+### Backpressure: как медленный consumer «давит обратно»
+
+**Идея backpressure'а**: consumer не должен тянуть из брокера больше, чем
+сможет обработать. Тогда перегрузка копится В БРОКЕРЕ (в его хранилище —
+дешёвом и предсказуемом), а не в клиенте (в памяти процесса — дорогом).
+
+**RabbitMQ — `prefetch` (basic.qos).** Брокер отдаёт одному consumer'у не
+больше `prefetch` НЕПОДТВЕРЖДЁННЫХ (unacked) сообщений. При manual ack
+(наш режим, этап 3) ack приходит только после обработки — значит,
+одновременно «в полёте» у consumer'а не больше `prefetch` сообщений.
+Медленный consumer ack'ит медленно → брокер перестаёт ему передавать →
+новые сообщения ждут в очереди. Нагрузка на БД/шлюз ограничена:
+`in-flight ≤ concurrency × prefetch`.
+
+Наша настройка payment-service (application.yml, `spring.rabbitmq.listener.simple`):
+`prefetch=10, concurrency=2, max-concurrency=4` — одновременно в работе
+не больше 20..40 платежей, сколько бы тысяч ни скопилось в очереди.
+
+**Kafka — `max.poll.records` + fetch-настройки + `concurrency`.** У Kafka
+нет per-message qos — consumer сам решает, сколько записей забрать за
+один `poll()`:
+
+- `max.poll.records=50` — потолок записей за poll. Меньше — consumer чаще
+  ack'ит (offset коммитится чаще, lag виден точнее, при падении меньше
+  повторной работы), но больше накладных затрат на polling. Больше — выше
+  пиковая пропускная способность, но между ack'ами consumer «держит»
+  партицию дольше;
+- `fetch.min.bytes=1` + `fetch.max.wait.ms=500` — брокер отдаёт данные
+  сразу, но не чаще раза в 500 мс (плавный поток без мелкой частоты
+  запросов); `max.partition.fetch.bytes=1MiB` — потолок на партицию;
+- `concurrency=2` — два consumer-потока (см. ниже, «как выбрать»).
+
+Offset коммитится только явным ack после обработки (manual, этап 5) —
+поэтому «недообработанное» никогда не считается прочитанным: ни при
+падеке, ни при rebalance сообщение не теряется, оно просто переживёт
+повторную доставку (at-least-once).
+
+### Consumer lag в Kafka (как мы его меряем)
+
+`lag(partition) = endOffset(partition) − committedOffset(consumerGroup, partition)`
+
+- `endOffset` — позиция, куда бы producer записал следующее сообщение
+  (Admin API `listOffsets(latest)`);
+- `committedOffset` — offset, который consumer group ЗАПОМНИЛ
+  (у нас — только после успешной обработки, manual ack).
+
+Lag = сколько сообщений ещё НЕ обработано этой группой. `KafkaLagSampler`
+выбирает оба числа каждые `sampler-interval` (в демо/тестах — 500 мс) и
+пишет в `mq.consumer.lag{topic, partition}`.
+
+Как читать динамику:
+
+| Lag | Что происходит |
+|---|---|
+| 0 | consumer успевает — поток обработан в реальном времени |
+| медленно растёт | producer быстрее consumer (нормально при пике: backlog копится в Kafka, а не теряется) |
+| быстро растёт | consumer упал / сильно замедлился / concurrency не хватает |
+| падает к 0 | consumer «догоняет» — backlog сжигается, система вернулась в норму |
+
+В RabbitMQ аналог — `mq.queue.depth` (ready-сообщения в очереди): то же
+самое, измеренное на стороне брокера.
+
+### Почему бесконечный retry опасен
+
+Обманчивая идея: «не получилось — попробуй ещё, ещё и ещё». Почему это
+ломает систему:
+
+1. **Одно сообщение блокирует партицию/очередь** (head-of-line blocking).
+   Kafka consumer обрабатывает записи партиции последовательно: если одно
+   сообщение делает бесконечные повторы, ВСЕ последующие в этой партиции
+   ждут. Система «здоровая по метрикам» и одновременно бесполезная.
+2. **Retry-шторм при сбое зависимого сервиса**. Шлюз лежит 5 минут,
+   consumer делает 500 попыток в секунду — он не лечит шлюз, а ещё и
+   нагружает его (и себя) в момент, когда тот и так на грани.
+3. **Нагрузка на БД неограниченна**: каждый retry — это запросы к БД
+   (маркеры, платежи) без результата.
+4. **Не видно проблему**: сообщения «висят в полёте» — ни в DLQ, ни в
+   обработанных. Оператор не знает, сколько их и что с ними делать.
+
+Наша стратегия (этапы 3, 8C, 8E): **bounded retry + DLQ + loud failure**.
+Transient-ошибка → ограниченное число повторов с exponential backoff
+(`max-retries=3`: 1s, 2s, 4s) → не помогло → DLQ с причиной
+(`retry_exhausted`). DLQ-путь сам защищён лимитом (этап 8C:
+`dlt.max-publish-failures`) — даже «битый DLT» не вешает партицию навсегда.
+И все эти события видны: `mq.consumer.errors`, `mq.consumer.error.rate`,
+`mq.dlq.*` (этап 8C). Bounded retry — это осознанная цена: мы МЕНЬШЕ
+повторяем и ЛУЧШЕ видим.
+
+### Как выбрать concurrency
+
+**Kafka.** `concurrency` = число consumer-потоков; каждый поток
+обрабатывает СВОЙ набор партиций. Правила:
+
+1. **Не больше числа партиций**: партицию одновременно читает один
+   consumer. `orders.events` имеет 3 партиции → `concurrency=4` даст один
+   простаивающий поток (метрика `mq.consumer.active` это покажет: группа
+   будет содержать 4 члена, а параллелизма больше 3 не станет).
+2. **Меньше — если consumer медленнее producer'а и это НЕ проблема**:
+   backlog всё равно уйдёт (lag растёт, потом падает), зато ниже пиковая
+   нагрузка на БД. Нагрузка — это `concurrency × (объём работы на запись)`.
+3. **Больше — только вместе с партициями**: если consumer стабильно не
+   успевает (lag монотонно растёт), сначала поднимаем число партиций
+   топика (только для НОВЫХ данных), потом — concurrency.
+4. **Ключ (orderId) ограничивает реальное параллелизование** одного
+   заказа, но не общего потока: разные заказы → разные партиции.
+
+**RabbitMQ.** `concurrency` = потоки, `prefetch` = in-flight на поток.
+Общая грань параллелизма = `concurrency × prefetch` — это и есть ваш
+лимит одновременной нагрузки на БД. Если БД держит 50 параллельных
+транзакций — настраиваем, например, `concurrency=5, prefetch=10`.
+
+### Как не перегрузить БД
+
+1. **Ограничьте in-flight** (prefetch/concurrency/max.poll.records) —
+   главный рычаг: сколько максимум сообщений обрабатывается ОДНОВРЕМЕННО,
+   неважно сколько накопилось в брокере.
+2. **Не гонитесь за пиковой пропускной способностью в ущерб p99**:
+   `max.poll.records=500` даст пик, но между ack'ами consumer «замораживается»
+   на минуту, а при падении повторит 500 сообщений. `50` — разумный баланс.
+3. **Измеряйте, не гадайте**: `mq.consumer.process.time` (p99 таймера)
+   против `mq.consumer.lag`/`mq.queue.depth`: если p99 обработки ×
+   in-flight < пропускной способности БД — вы в пределах.
+4. **Backoff на retry** (exponential) не «дожимает» сбитую БД: 1s/2s/4s
+   вместо 500 попыток в секунду.
+5. **Отдельный пул БД для consumer'а** (если сервис и API делят
+   datasource) — продвинутый приём, в учебном проекте пул общий, но
+   in-flight-лимит уже изолирует consumer'овский трафик.
+
+### Инженерия «медленного consumer'а»
+
+`payment-service` умеет замедлять «платёжный шлюз» (PaymentSimulator,
+этап 3 — сбои; этап 8E — задержка):
+
+```bash
+# замедлить: каждый платёж занимает 2000 мс (медленный consumer)
+curl -X POST 'localhost:8081/internal/simulator/slowdown?ms=2000'
+
+# посмотреть состояние симулятора
+curl localhost:8081/internal/simulator/state
+# -> {"gatewayDelayMs":2000,"gatewayDown":false,"declineAll":false}
+
+# вернуть шлюз в норму
+curl -X DELETE 'localhost:8081/internal/simulator/slowdown'
+```
+
+Задержка сидит внутри `PaymentSimulator.process()` — то есть в той же
+точке, где в реальной системе был бы вызов внешнего платёжного API:
+listener получает сообщение, платёжный сервис «думает» N мс, только потом
+ack. Именно так ведёт себя медленный consumer в проде: он не «не
+обрабатывает» — он обрабатывает МЕДЛЕННО.
+
+### Нагрузочный сценарий: 1000 заказов → медленный payment → stop → start
+
+Полный сценарий автоматизирован скриптом `scripts/load-test.sh`
+(запускает broker'ы и оба сервиса сам, делает всё, что описано ниже):
+
+```bash
+./scripts/load-test.sh                 # N=1000, SLOW_MS=500, STOP_WAVE=100
+N=200 SLOW_MS=2000 ./scripts/load-test.sh   # свой режим (быстрее)
+```
+
+Пошагово (ручной режим, для понимания):
+
+1. **Поднять окружение (Kafka-режим):**
+   ```bash
+   docker compose --profile postgres --profile kafka up -d
+   mvn -pl order-service  spring-boot:run -Dspring-boot.run.profiles=kafka &
+   mvn -pl payment-service spring-boot:run -Dspring-boot.run.profiles=kafka &
+   ```
+2. **Замедлить consumer**: `curl -X POST 'localhost:8081/internal/simulator/slowdown?ms=2000'`.
+3. **Нагрузить**: 1000 заказов через REST order-service
+   (`POST /api/orders`) — outbox (этап 7) публикует 1000 OrderCreated
+   в `orders.events`.
+4. **Наблюдать**: `curl localhost:8081/actuator/metrics/mq.consumer.lag` —
+   lag РАСТЁТ (payment не успевает: 2 потока × 2000 мс/платёж = 1 платёж/с
+   на поток, а приходит ~10/с). Сообщения НЕ теряются — они ждут в Kafka.
+   `mq.consumer.process.time` показывает ~2 с на сообщение.
+5. **Дождаться догоняния**: producer остановился, consumer «сжигает»
+   backlog: lag плавно падает к 0. Все 1000 платежей COMPLETED.
+6. **Остановить consumer** (kill payment-service). Создать ещё 100 заказов —
+   они копятся в Kafka (никому не доставлены).
+7. **Восстановить consumer** (запустить payment-service снова).
+   Uncommitted offsets → все 100 событий доставлены повторно (at-least-once)
+   и обработаны. Lag снова 0. Дублей нет (идемпотентность, этап 6:
+   eventId-маркер + unique(order_id)).
+8. **Сводка метрик**: `process.time.count ≈ 1100`, `errors=0`,
+   `retry.rate=0` (если не включать сбои). Для error rate:
+   `POST /internal/simulator/fail-all` → те же заказы уйдут в
+   `orders.events.dlt` после bounded retry, `mq.consumer.error.rate`
+   поднимется (и опадёт после `DELETE /internal/simulator/fail-all`).
+
+Что показано сценарием:
+
+- **медленный consumer** → рост lag, а не потеря/краш (backpressure);
+- **rebalance** (stop/start, смена участников группы) → повторная
+  доставка, идемпотентность гасит дубли;
+- **большой поток** (1000+) → система копит и сжигает backlog, БД не
+  перегружена (in-flight ограничен);
+- **метрики** отражают всё: lag, queue depth, processing time, error/retry rate.
+
+### Тесты этапа 8E
+
+**Unit (без Docker, всегда зелёные):**
+
+- `ConsumerMetricsTest` (common, 8 тестов): timer processing time с
+  тегами event-type/result; lag-gauge по партиции + totalLag (и clamp
+  отрицательного lag); queue-depth gauge; active consumers; counters
+  errors/retries; rate-метрики (скользящее окно); независимость
+  error/retry rate.
+- `OrderCreatedListenerMetricsTest` (payment, 6 тестов): RabbitMQ-путь
+  пишет те же метрики — success → timer{result=success}; transient →
+  `mq.consumer.retries++` (доставка закрывается success — переложили);
+  retry-исчерпание → errors{type=retry_exhausted}; non-retryable →
+  errors{type=non_retryable}; poison → errors{type=poison}; БД-сбой →
+  retry.
+- `PaymentSimulator.slowDown()` — сам механизм замедления покрыт
+  интеграционным тестом ниже (50 мс/платёж).
+
+**E2E (Testcontainers: Kafka + Postgres; без Docker пропускаются):**
+
+- `BackpressureIntegrationTest` (payment, 4 теста):
+  1. `slowConsumer_backlogBuildsAndDrains_noMessageLoss` — шлюз 50 мс,
+     150 заказов: lag был > 0 (backlog копился), все 150 COMPLETED
+     (без потерь), в конце lag = 0 (consumer догнал);
+  2. `consumerStopped_noLoss_recoversAfterRestart` — container listener'а
+     остановлен (аналог упавшего процесса/ребаланса), 5 заказов
+     опубликовано — lag растёт, ничего не обработано; container запущен
+     обратно — все 5 доставлены повторно и обработаны, lag = 0;
+  3. `redeliveredEvent_processedOnce_noDuplicates` — одно и то же
+     событие (один eventId) доставлено 3 раза: ровно 1 платёж, 1 маркер,
+     1 PaymentCompleted, DLT пуста;
+  4. `gatewayDown_errorsGoToDlt_errorRateMetricRises` — сбой шлюза:
+     события после bounded retry в DLT, `mq.consumer.errors ≥ N`,
+     `mq.consumer.error.rate > 0` (rate-метрика отражает текущий поток
+     ошибок), платежей не создано.
+
+### Как запустить
+
+```bash
+# 1) broker'ы (Kafka-режим)
+docker compose --profile postgres --profile kafka up -d
+
+# 2) сервисы (Kafka-режим, метрики на :8081)
+mvn -pl order-service  spring-boot:run -Dspring-boot.run.profiles=kafka &
+mvn -pl payment-service spring-boot:run -Dspring-boot.run.profiles=kafka &
+
+# 3) метрики
+curl -s localhost:8081/actuator/metrics/mq.consumer.lag
+curl -s localhost:8081/actuator/metrics/mq.consumer.process.time.count
+curl -s localhost:8081/actuator/metrics/mq.consumer.error.rate
+curl -s localhost:8081/actuator/metrics/mq.consumer.retry.rate
+
+# 4) медленный consumer + нагрузка (или целиком: ./scripts/load-test.sh)
+curl -X POST 'localhost:8081/internal/simulator/slowdown?ms=2000'
+curl -X POST localhost:8080/api/orders -H 'Content-Type: application/json' \
+  -d '{"customerId":"c1","productId":"p1","amount":100,"quantity":1,"channel":"web"}'
+# наблюдение: lag растёт -> падает к 0 -> COMPLETED += 1
+```
+
+### Критерии завершения этапа 8E
+
+- [x] `payment-service` искусственно замедляется (шлюз N мс/операция,
+      REST-управление + метка в симуляторе).
+- [x] Ограничение параллелизма: RabbitMQ `prefetch`/`concurrency`/
+      `max-concurrency`; Kafka `max.poll.records`/fetch-настройки/
+      `concurrency` (свойства `app.mq.consumer.*`, подхватываются config'ами).
+- [x] Метрики: processing time, queue depth, consumer lag,
+      active consumers, error rate, retry rate (Micrometer, actuator).
+- [x] Нагрузочный сценарий 1000 заказов: медленный payment-service,
+      остановка consumer'а, восстановление (`scripts/load-test.sh` +
+      ручной сценарий выше).
+- [x] Демонстрация: медленный consumer -> рост lag и догоняние;
+      stop/start -> rebalance и повторная доставка; bounded retry ->
+      error rate; дубли -> один бизнес-эффект.
+- [x] Тесты: медленный consumer не теряет сообщения; остановленный
+      consumer не теряет сообщения; восстановленный продолжает
+      обработку; повторная доставка не создаёт дублей; метрики
+      отражают lag и error rate.
+- [x] Регрессия этапов 1–8D зелёная (E2E без Docker-демона пропускаются,
+      unit/JVM-интеграция — зелёные).
+
+### Ограничения этапа 8E (осознанно не сделано)
+
+- **Meters без Prometheus/Grafana**: метрики в actuator'е (JSON);
+  экспорт в Prometheus и дашборды — кандидат на этап 10 (observability).
+- **`KafkaLagSampler` меряет одну consumer group** (ту, для которой
+  создан). Другие группы сервиса — та же схема, один bean на группу.
+- **Гранулярность rate-окна 1 с** (60 buckets): для демо/учёбы достаточно;
+  в проде окно и разбивку настроят под реальные пиковые потоки.
+- **Скрипт нагрузки — bash без jq**: парсит gauge-метрики по строке
+  (первая value в партиции). Для многопартиционных топиков в проде
+  суммируют все partitions (в коде `totalLag()` уже так).
+- **Load-test скрипт управляет сервисами сам** (запускает через maven):
+  порты 8080/8081 должны быть свободны; альтернатива — запустить сервисы
+  вручную и выполнять шаги сценария по одному (см. «Нагрузочный
+  сценарий», ручной режим).
+
+---
+
+**Этап 8 завершён (8, 8B, 8C, 8D, 8E).** Дальше по дорожной карте:
+**этап 9 — Наблюдаемость** (Micrometer, Prometheus, Grafana — метрики
+этапа 8E лягут в дашборды), затем **этап 10 — финальная полировка**.

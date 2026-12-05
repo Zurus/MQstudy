@@ -7,6 +7,7 @@ import com.example.mq.common.RabbitConstants;
 import com.example.mq.common.errors.EventPublishException;
 import com.example.mq.common.errors.NonRetryableException;
 import com.example.mq.common.errors.TransientException;
+import com.example.mq.common.metrics.ConsumerMetrics;
 import com.example.mq.common.publishing.ConfirmingPublisher;
 import com.example.mq.payment.domain.Payment;
 import com.example.mq.payment.service.PaymentService;
@@ -22,6 +23,7 @@ import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
+import java.time.Duration;
 
 /**
  * Consumer payment-service: слушает OrderCreated (этап 3: ack + retry + DLQ).
@@ -64,21 +66,42 @@ public class OrderCreatedListener {
     private final PaymentEventPublisher paymentEvents;
     private final ObjectMapper objectMapper;
     private final MqProperties properties;
+    /**
+     * Этап 8E: метрики производительности (processing time, error/retry rate).
+     * Может быть null (старый конструктор/тесты) — finish() учитывает.
+     */
+    private final ConsumerMetrics consumerMetrics;
+
+    /**
+     * Этап 8E: конструктор с метриками. Spring выбирает его автоматически
+     * (ConsumerMetrics — бён RabbitConfig в RabbitMQ-режиме).
+     */
+    public OrderCreatedListener(PaymentService paymentService,
+                                ConfirmingPublisher confirmingPublisher,
+                                PaymentEventPublisher paymentEvents,
+                                ObjectMapper objectMapper,
+                                MqProperties properties,
+                                ConsumerMetrics consumerMetrics) {
+        this.paymentService = paymentService;
+        this.confirmingPublisher = confirmingPublisher;
+        this.paymentEvents = paymentEvents;
+        this.objectMapper = objectMapper;
+        this.properties = properties;
+        this.consumerMetrics = consumerMetrics;
+    }
 
     public OrderCreatedListener(PaymentService paymentService,
                                 ConfirmingPublisher confirmingPublisher,
                                 PaymentEventPublisher paymentEvents,
                                 ObjectMapper objectMapper,
                                 MqProperties properties) {
-        this.paymentService = paymentService;
-        this.confirmingPublisher = confirmingPublisher;
-        this.paymentEvents = paymentEvents;
-        this.objectMapper = objectMapper;
-        this.properties = properties;
+        this(paymentService, confirmingPublisher, paymentEvents, objectMapper,
+                properties, null);
     }
 
     @RabbitListener(queues = RabbitConstants.ORDER_CREATED_QUEUE, ackMode = "MANUAL")
     public void onOrderCreated(Message message, Channel channel) throws IOException {
+        long startNanos = System.nanoTime();
         long deliveryTag = message.getMessageProperties().getDeliveryTag();
         int attempt = retryCount(message);
 
@@ -91,6 +114,7 @@ public class OrderCreatedListener {
                             + "Rejecting to DLQ (basicNack requeue=false). Body preview: {}",
                     RabbitConstants.ORDER_CREATED_QUEUE, deliveryTag, attempt, e.toString(),
                     preview(message));
+            finish("OrderCreated", startNanos, "error", "poison");
             channel.basicNack(deliveryTag, false, false);
             return;
         }
@@ -109,12 +133,14 @@ public class OrderCreatedListener {
             log.info("Processed OrderCreated (basicAck): eventId={}, orderId={}, correlationId={}",
                     event.eventId(), event.orderId(), event.correlationId());
             channel.basicAck(deliveryTag, false);
+            finish("OrderCreated", startNanos, "success", null);
         } catch (TransientException | DataAccessException | EventPublishException e) {
-            onTransientError(channel, deliveryTag, message, event, attempt, e);
+            onTransientError(channel, deliveryTag, message, event, attempt, e, startNanos);
         } catch (NonRetryableException e) {
             log.error("Non-retryable error while processing OrderCreated (eventId={}, orderId={}, "
                             + "correlationId={}): {}. Rejecting to DLQ immediately (basicNack requeue=false)",
                     event.eventId(), event.orderId(), event.correlationId(), e.getMessage(), e);
+            finish("OrderCreated", startNanos, "error", "non_retryable");
             channel.basicNack(deliveryTag, false, false);
         } catch (Exception e) {
             // Неожиданная ошибка (NPE, баг и т.п.): повторять детерминированный сбой
@@ -122,7 +148,23 @@ public class OrderCreatedListener {
             log.error("UNEXPECTED error while processing OrderCreated (eventId={}, orderId={}, "
                     + "correlationId={}): treating as non-retryable, rejecting to DLQ",
                     event.eventId(), event.orderId(), event.correlationId(), e);
+            finish("OrderCreated", startNanos, "error", "unexpected");
             channel.basicNack(deliveryTag, false, false);
+        }
+    }
+
+    /**
+     * Этап 8E: фиксация времени обработки сообщения (от входа до ack/nack)
+     * и, при ошибке, счётчика ошибок (тип — причина).
+     */
+    private void finish(String name, long startNanos, String result, String errorType) {
+        if (consumerMetrics == null) {
+            return;
+        }
+        consumerMetrics.recordProcessing(name, result,
+                Duration.ofNanos(System.nanoTime() - startNanos));
+        if (errorType != null) {
+            consumerMetrics.recordError(errorType);
         }
     }
 
@@ -132,20 +174,28 @@ public class OrderCreatedListener {
      * переложен с задержкой); если исчерпаны — DLQ.
      */
     private void onTransientError(Channel channel, long deliveryTag, Message message,
-                                  OrderCreatedEvent event, int attempt, Exception e)
+                                  OrderCreatedEvent event, int attempt, Exception e, long startNanos)
             throws IOException {
         int maxRetries = properties.getRetry().getMaxRetries();
         if (attempt < maxRetries) {
             long delayMs = properties.getRetry().backoffMillis(attempt);
             publishToRetry(message, attempt + 1, delayMs);
+            // Этап 8E: повторная доставка — в метрику retry rate
+            if (consumerMetrics != null) {
+                consumerMetrics.recordRetry();
+            }
             log.warn("Transient error ({}), retry {}/{} in {}ms: eventId={}, orderId={}, correlationId={}",
                     e.getMessage(), attempt + 1, maxRetries, delayMs,
                     event.eventId(), event.orderId(), event.correlationId());
             channel.basicAck(deliveryTag, false);
+            // сообщение «переложено с задержкой» — для текущего обработчика
+            // это нормальный исход (retry), а не ошибка
+            finish("OrderCreated", startNanos, "success", null);
         } else {
             log.error("Retries exhausted ({} retries, last error: {}): sending OrderCreated to DLQ. "
                             + "eventId={}, orderId={}, correlationId={}",
                     maxRetries, e.getMessage(), event.eventId(), event.orderId(), event.correlationId());
+            finish("OrderCreated", startNanos, "error", "retry_exhausted");
             channel.basicNack(deliveryTag, false, false);
         }
     }

@@ -68,9 +68,8 @@ public class KafkaPaymentsEventsListener {
             return;
         }
         switch (type) {
-            case KafkaConstants.EVENT_PAYMENT_COMPLETED -> pipeline.process(record, ack,
-                    "PaymentCompleted",
-                    json -> objectMapper.readValue(json, PaymentCompletedEvent.class),
+            case KafkaConstants.EVENT_PAYMENT_COMPLETED -> pipeline.processVersioned(record, ack,
+                    "PaymentCompleted", PaymentCompletedEvent.class,
                     // схема: обязательные поля
                     e -> EventValidation.first(
                             EventValidation.required("eventId", e.eventId()),

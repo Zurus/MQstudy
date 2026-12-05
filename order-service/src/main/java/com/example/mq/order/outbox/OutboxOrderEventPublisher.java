@@ -1,6 +1,7 @@
 package com.example.mq.order.outbox;
 
 import com.example.mq.common.OrderCancelledEvent;
+import com.example.mq.common.OrderConfirmedEvent;
 import com.example.mq.common.OrderCreatedEvent;
 import com.example.mq.common.OrderFailedEvent;
 import com.example.mq.common.OrderPaidEvent;
@@ -71,6 +72,11 @@ public class OutboxOrderEventPublisher implements com.example.mq.order.events.Or
     @Override
     public void publishOrderFailed(OrderFailedEvent event) {
         write(OutboxEventType.ORDER_FAILED, event.orderId(), event);
+    }
+
+    @Override
+    public void publishOrderConfirmed(OrderConfirmedEvent event) {
+        write(OutboxEventType.ORDER_CONFIRMED, event.orderId(), event);
     }
 
     /**

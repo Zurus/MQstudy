@@ -84,9 +84,8 @@ public class KafkaOrdersEventsListener {
             return;
         }
         switch (type) {
-            case KafkaConstants.EVENT_ORDER_CREATED -> pipeline.process(record, ack,
-                    "OrderCreated",
-                    json -> objectMapper.readValue(json, OrderCreatedEvent.class),
+            case KafkaConstants.EVENT_ORDER_CREATED -> pipeline.processVersioned(record, ack,
+                    "OrderCreated", OrderCreatedEvent.class,
                     // схема: обязательные поля (нечитаемое/неполное тело — poison)
                     e -> EventValidation.first(
                             EventValidation.required("eventId", e.eventId()),
@@ -111,9 +110,8 @@ public class KafkaOrdersEventsListener {
                                 + "orderId={}, correlationId={}",
                                 event.eventId(), event.orderId(), event.correlationId());
                     });
-            case KafkaConstants.EVENT_ORDER_CANCELLED -> pipeline.process(record, ack,
-                    "OrderCancelled",
-                    json -> objectMapper.readValue(json, OrderCancelledEvent.class),
+            case KafkaConstants.EVENT_ORDER_CANCELLED -> pipeline.processVersioned(record, ack,
+                    "OrderCancelled", OrderCancelledEvent.class,
                     e -> EventValidation.first(
                             EventValidation.required("eventId", e.eventId()),
                             EventValidation.required("orderId", e.orderId())),

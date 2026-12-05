@@ -1,6 +1,7 @@
 package com.example.mq.order.events;
 
 import com.example.mq.common.OrderCancelledEvent;
+import com.example.mq.common.OrderConfirmedEvent;
 import com.example.mq.common.OrderCreatedEvent;
 import com.example.mq.common.OrderFailedEvent;
 import com.example.mq.common.OrderPaidEvent;
@@ -116,5 +117,24 @@ public class RabbitOrderEventPublisher implements OrderEventPublisher {
                 "OrderFailed " + event.eventId(), event);
         publisher.publish(RabbitConstants.EXCHANGE_FANOUT, RabbitConstants.ORDER_FAILED_ROUTING_KEY,
                 "OrderFailed " + event.eventId(), event);
+    }
+
+    /**
+     * OrderConfirmed (этап 8D): новый тип события — saga happy path
+     * завершена. Функциональных потребителей пока нет (копия — audit
+     * через fanout); добавление eventType не ломает старые consumer'ы —
+     * они его не знают и игнорируют (UNKNOWN_EVENT_TYPE).
+     */
+    @Override
+    public void publishOrderConfirmed(OrderConfirmedEvent event) {
+        log.info("Publishing OrderConfirmed (publisher confirms on): eventId={}, orderId={}, "
+                        + "correlationId={} -> {} + {} [{}]",
+                event.eventId(), event.orderId(), event.correlationId(),
+                RabbitConstants.EXCHANGE, RabbitConstants.EXCHANGE_FANOUT,
+                RabbitConstants.ORDER_CONFIRMED_ROUTING_KEY);
+        publisher.publish(RabbitConstants.EXCHANGE, RabbitConstants.ORDER_CONFIRMED_ROUTING_KEY,
+                "OrderConfirmed " + event.eventId(), event);
+        publisher.publish(RabbitConstants.EXCHANGE_FANOUT, RabbitConstants.ORDER_CONFIRMED_ROUTING_KEY,
+                "OrderConfirmed " + event.eventId(), event);
     }
 }

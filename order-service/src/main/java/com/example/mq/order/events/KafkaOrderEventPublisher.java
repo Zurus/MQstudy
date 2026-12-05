@@ -1,7 +1,9 @@
 package com.example.mq.order.events;
 
+import com.example.mq.common.EventEnvelopeCodec;
 import com.example.mq.common.KafkaConstants;
 import com.example.mq.common.OrderCancelledEvent;
+import com.example.mq.common.OrderConfirmedEvent;
 import com.example.mq.common.OrderCreatedEvent;
 import com.example.mq.common.OrderFailedEvent;
 import com.example.mq.common.OrderPaidEvent;
@@ -33,6 +35,13 @@ import java.util.concurrent.ExecutionException;
  *   <li>новый тип — {@link OrderFailedEvent} (saga упала до оплаты).</li>
  * </ul>
  *
+ * <p>Расширен в этапе 8D (версионирование событий): тело сообщения —
+ * не голый JSON, а {@linkplain EventEnvelopeCodec конверт}
+ * {@code {eventId, eventType, eventVersion, occurredAt, correlationId,
+ * payload}} — consumer'ы видят версию схемы и могут отклонить
+ * несовместимую (DLQ, UNSUPPORTED_EVENT_VERSION). Новый тип события —
+ * {@link OrderConfirmedEvent} (OrderConfirmed, v1).
+ *
  * <p>Гарантия: блокирующий {@code .get()} — возврат = подтверждение
  * брокера (acks=all, delivery.timeout.ms=10s, retries=5 внутри него);
  * без подтверждения — {@link EventPublishException}, relay повторит
@@ -46,11 +55,13 @@ public class KafkaOrderEventPublisher implements com.example.mq.order.outbox.Ord
 
     private final KafkaTemplate<String, String> kafka;
     private final ObjectMapper objectMapper;
+    private final EventEnvelopeCodec codec;
 
     public KafkaOrderEventPublisher(KafkaTemplate<String, String> kafka,
                                     ObjectMapper objectMapper) {
         this.kafka = kafka;
         this.objectMapper = objectMapper;
+        this.codec = new EventEnvelopeCodec(objectMapper);
     }
 
     @Override
@@ -73,6 +84,12 @@ public class KafkaOrderEventPublisher implements com.example.mq.order.outbox.Ord
         publish(KafkaConstants.EVENT_ORDER_FAILED, event.orderId(), event);
     }
 
+    /** Этап 8D: новый тип события (OrderConfirmed, v1). */
+    @Override
+    public void send(OrderConfirmedEvent event) {
+        publish(KafkaConstants.EVENT_ORDER_CONFIRMED, event.orderId(), event);
+    }
+
     /**
      * Опубликовать событие, дождавшись подтверждения брокера
      * (acks=all, delivery.timeout.ms=10s, retries=5 внутри него).
@@ -87,7 +104,9 @@ public class KafkaOrderEventPublisher implements com.example.mq.order.outbox.Ord
     private void publish(String type, UUID orderId, Object event) {
         String payload;
         try {
-            payload = objectMapper.writeValueAsString(event);
+            // Этап 8D: тело — конверт (eventId/eventType/eventVersion/
+            // occurredAt/correlationId/payload), а не голое событие
+            payload = codec.encode(type, event);
         } catch (JsonProcessingException e) {
             throw new EventPublishException("Cannot serialize " + type + " for orderId=" + orderId
                     + ": " + e.getMessage(), e);

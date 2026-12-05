@@ -1,6 +1,7 @@
 package com.example.mq.order.outbox;
 
 import com.example.mq.common.OrderCancelledEvent;
+import com.example.mq.common.OrderConfirmedEvent;
 import com.example.mq.common.OrderCreatedEvent;
 import com.example.mq.common.OrderFailedEvent;
 import com.example.mq.common.OrderPaidEvent;
@@ -18,7 +19,9 @@ public enum OutboxEventType {
     ORDER_PAID(OrderPaidEvent.class),
     ORDER_CANCELLED(OrderCancelledEvent.class),
     /** Этап 8: saga упала до оплаты — компенсация платежа не нужна. */
-    ORDER_FAILED(OrderFailedEvent.class);
+    ORDER_FAILED(OrderFailedEvent.class),
+    /** Этап 8D: новый тип события (OrderConfirmed, v1). */
+    ORDER_CONFIRMED(OrderConfirmedEvent.class);
 
     private final Class<?> eventClass;
 

@@ -33,6 +33,14 @@ public final class DlqReasons {
     public static final String INVALID_JSON = "INVALID_JSON";
     public static final String UNKNOWN_EVENT_TYPE = "UNKNOWN_EVENT_TYPE";
     public static final String SCHEMA_VIOLATION = "SCHEMA_VIOLATION";
+    /**
+     * Этап 8D: версия схемы события (eventVersion) вне диапазона
+     * [oldest, current], который consumer понимает (см. EventContracts).
+     * НЕ retryable: повтор доставки той же версии ничего не изменит —
+     * запись в DLQ сразу (отдельно от SCHEMA_VIOLATION: причина другая —
+     * не битое поле, а несуществующая/слишком новая версия схемы).
+     */
+    public static final String UNSUPPORTED_EVENT_VERSION = "UNSUPPORTED_EVENT_VERSION";
     public static final String BUSINESS_RULE_VIOLATION = "BUSINESS_RULE_VIOLATION";
     public static final String RETRY_EXHAUSTED = "RETRY_EXHAUSTED";
     public static final String NON_RETRYABLE = "NON_RETRYABLE";

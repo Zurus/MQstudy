@@ -27,6 +27,12 @@ public class MqProperties {
     /** Этап 8C: поведение dead-letter path. */
     private final Dlt dlt = new Dlt();
 
+    /** Этап 8E: ограничение параллелизма consumer'ов (prefetch/concurrency/fetch). */
+    private final Consumer consumer = new Consumer();
+
+    /** Этап 8E: интервал периодической выборки метрик (lag, глубина очереди). */
+    private final Metrics metrics = new Metrics();
+
     public Duration getConfirmTimeout() {
         return confirmTimeout;
     }
@@ -41,6 +47,14 @@ public class MqProperties {
 
     public Dlt getDlt() {
         return dlt;
+    }
+
+    public Consumer getConsumer() {
+        return consumer;
+    }
+
+    public Metrics getMetrics() {
+        return metrics;
     }
 
     public static class Retry {
@@ -97,6 +111,155 @@ public class MqProperties {
 
         public void setMaxPublishFailures(int maxPublishFailures) {
             this.maxPublishFailures = maxPublishFailures;
+        }
+    }
+
+    /**
+     * Этап 8E: ограничение параллелизма consumer'ов — backpressure на уровне
+     * клиента. Идеи (см. README «Этап 8E»):
+     * <ul>
+     *   <li>RabbitMQ: {@code prefetch} = basic.qos — сколько НЕПРОВЕРЕННЫХ
+     *       (unacked) сообщений брокер даст ОДНОМУ consumer'у; параллельность
+     *       = {@code concurrency}..{@code maxConcurrency} потоков;
+     *       in-flight = prefetch × активные consumer'ы.</li>
+     *   <li>Kafka: {@code concurrency} — поток-консумеров (НЕ БОЛЬШЕ число
+     *       партиций — лишние будут простаивать); {@code maxPollRecords} —
+     *       сколько записей за один poll; fetch-настройки регулируют, сколько
+     *       брокер отдаёт за запрос (мелкие частые vs крупные редкие).</li>
+     * </ul>
+     */
+    public static class Consumer {
+
+        private final Rabbit rabbit = new Rabbit();
+        private final Kafka kafka = new Kafka();
+
+        public Rabbit getRabbit() {
+            return rabbit;
+        }
+
+        public Kafka getKafka() {
+            return kafka;
+        }
+
+        public static class Rabbit {
+
+            /** basic.qos: максимум unacked-сообщений на consumer (backpressure). */
+            private int prefetch = 10;
+
+            /** Стартовое число потоков-consumer'ов (listener-контейнера). */
+            private int concurrency = 1;
+
+            /** Максимум потоков при росте нагрузки (Spring поднимает сам). */
+            private int maxConcurrency = 2;
+
+            public int getPrefetch() {
+                return prefetch;
+            }
+
+            public void setPrefetch(int prefetch) {
+                this.prefetch = prefetch;
+            }
+
+            public int getConcurrency() {
+                return concurrency;
+            }
+
+            public void setConcurrency(int concurrency) {
+                this.concurrency = concurrency;
+            }
+
+            public int getMaxConcurrency() {
+                return maxConcurrency;
+            }
+
+            public void setMaxConcurrency(int maxConcurrency) {
+                this.maxConcurrency = maxConcurrency;
+            }
+        }
+
+        public static class Kafka {
+
+            /**
+             * Число потоков-консумеров контейнера. Должно быть ≤ числу
+             * партиций топика: каждый поток получает свой набор партиций,
+             * больше потоков — просто простаивающие consumer'ы.
+             */
+            private int concurrency = 2;
+
+            /**
+             * Максимум записей за один {@code poll()}. Меньше — чаще опрашиваем
+             * (быстрее ack/redelivery, ниже p99 задержки), но больше системных
+             * вызовов; больше — выше пиковая пропускная способность, но дольше
+             * «держим» партицию между ack'ами.
+             */
+            private int maxPollRecords = 50;
+
+            /**
+             * Минимум байтов в ответе брокера. 1 — не ждать, отдавать сразу;
+             * больше — брокер копит данные (эффективнее сеть, выше задержка).
+             */
+            private int fetchMinBytes = 1;
+
+            /** Сколько ждать, пока наберётся fetch.min.bytes (мс). */
+            private int fetchMaxWaitMs = 500;
+
+            /** Максимум байтов на ПАРТИЦИЮ в одном fetch (дефолт 1MiB). */
+            private int maxPartitionFetchBytes = 1024 * 1024;
+
+            public int getConcurrency() {
+                return concurrency;
+            }
+
+            public void setConcurrency(int concurrency) {
+                this.concurrency = concurrency;
+            }
+
+            public int getMaxPollRecords() {
+                return maxPollRecords;
+            }
+
+            public void setMaxPollRecords(int maxPollRecords) {
+                this.maxPollRecords = maxPollRecords;
+            }
+
+            public int getFetchMinBytes() {
+                return fetchMinBytes;
+            }
+
+            public void setFetchMinBytes(int fetchMinBytes) {
+                this.fetchMinBytes = fetchMinBytes;
+            }
+
+            public int getFetchMaxWaitMs() {
+                return fetchMaxWaitMs;
+            }
+
+            public void setFetchMaxWaitMs(int fetchMaxWaitMs) {
+                this.fetchMaxWaitMs = fetchMaxWaitMs;
+            }
+
+            public int getMaxPartitionFetchBytes() {
+                return maxPartitionFetchBytes;
+            }
+
+            public void setMaxPartitionFetchBytes(int maxPartitionFetchBytes) {
+                this.maxPartitionFetchBytes = maxPartitionFetchBytes;
+            }
+        }
+    }
+
+    /** Этап 8E: периодические метрики (lag, глубина очереди, активные consumer'ы). */
+    public static class Metrics {
+
+        /** Интервал выборки lag/глубины очереди/активных consumer'ов. */
+        private Duration samplerInterval = Duration.ofSeconds(15);
+
+        public Duration getSamplerInterval() {
+            return samplerInterval;
+        }
+
+        public void setSamplerInterval(Duration samplerInterval) {
+            this.samplerInterval = samplerInterval;
         }
     }
 }

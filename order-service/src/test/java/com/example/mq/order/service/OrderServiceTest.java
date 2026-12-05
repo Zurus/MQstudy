@@ -6,6 +6,7 @@ import ch.qos.logback.core.read.ListAppender;
 import com.example.mq.common.InventoryFailedEvent;
 import com.example.mq.common.InventoryReservedEvent;
 import com.example.mq.common.OrderCancelledEvent;
+import com.example.mq.common.OrderConfirmedEvent;
 import com.example.mq.common.OrderCreatedEvent;
 import com.example.mq.common.OrderFailedEvent;
 import com.example.mq.common.OrderPaidEvent;
@@ -122,6 +123,9 @@ class OrderServiceTest {
         assertThat(event.amount()).isEqualByComparingTo(amount);
         assertThat(event.occurredAt()).isNotNull();
         assertThat(event.correlationId()).isEqualTo("corr-1");
+        // Этап 8D: событие несёт версию схемы (текущая — v3;
+        // createOrder пока не использует опциональный channel)
+        assertThat(event.eventVersion()).isEqualTo(3);
     }
 
     @Test
@@ -427,8 +431,15 @@ class OrderServiceTest {
 
         assertThat(order.getStatus()).isEqualTo(OrderStatus.CONFIRMED);
         verify(repository).save(order);
-        // подтверждение заказа событий не публикует (terminal-состояние saga)
-        verifyNoEventsPublished();
+        // Этап 8D: happy path фиксируется НОВЫМ типом события (OrderConfirmed, v1);
+        // старые consumer'ы его не знают и безопасно игнорируют
+        ArgumentCaptor<OrderConfirmedEvent> captor = ArgumentCaptor.forClass(OrderConfirmedEvent.class);
+        verify(orderEvents).publishOrderConfirmed(captor.capture());
+        OrderConfirmedEvent confirmed = captor.getValue();
+        assertThat(confirmed.orderId()).isEqualTo(order.getId());
+        assertThat(confirmed.eventVersion()).isEqualTo(1);
+        assertThat(confirmed.correlationId()).isEqualTo("corr-saga");
+        verifyNoOtherEventsPublished();
     }
 
     @Test
@@ -628,10 +639,11 @@ class OrderServiceTest {
         runTwoConsumers(() -> service.handleInventoryReserved(event));
 
         // PAID -> CONFIRMED ровно один раз: победитель сохранил заказ,
-        // проигравший остановился на маркере; событий saga не публикует никто
+        // проигравший остановился на маркере; OrderConfirmed публикует победитель
         verify(repository, times(1)).save(any(Order.class));
         assertThat(markerStore).containsExactly(event.eventId());
-        verifyNoEventsPublished();
+        verify(orderEvents, times(1)).publishOrderConfirmed(any());
+        verifyNoOtherEventsPublished();
     }
 
     @Test
@@ -755,6 +767,14 @@ class OrderServiceTest {
     }
 
     private void verifyNoEventsPublished() {
+        verify(orderEvents, never()).publishOrderCreated(any());
+        verify(orderEvents, never()).publishOrderPaid(any());
+        verify(orderEvents, never()).publishOrderCancelled(any());
+        verify(orderEvents, never()).publishOrderFailed(any());
+        verify(orderEvents, never()).publishOrderConfirmed(any());
+    }
+
+    private void verifyNoOtherEventsPublished() {
         verify(orderEvents, never()).publishOrderCreated(any());
         verify(orderEvents, never()).publishOrderPaid(any());
         verify(orderEvents, never()).publishOrderCancelled(any());

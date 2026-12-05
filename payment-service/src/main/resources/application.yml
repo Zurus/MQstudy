@@ -23,6 +23,23 @@ spring:
     port: ${RABBITMQ_PORT:5672}
     username: ${RABBITMQ_USER:app}
     password: ${RABBITMQ_PASSWORD:app}
+    listener:
+      simple:
+        # ==================== Этап 8E: backpressure (RabbitMQ) ====================
+        # prefetch — сколько НЕПОДТВЕРЖДЁННЫХ (in-flight) сообщений брокер
+        # отдаёт ОДНОМУ consumer'у (basic.qos). Пока сообщения не ack'нуты,
+        # брокер не передаёт новые: медленный consumer сам ограничивает
+        # поток — и broker/ОЗУ не забиваются (см. README «Этап 8E»).
+        # 10: до 10 платежей «в полёте» = верхняя грань одновременной
+        # нагрузки на БД/шлюз. С prefetch=1 backpressure максимален,
+        # но пропускная способность падает (одна запись за раз).
+        prefetch: ${MQ_RABBIT_PREFETCH:10}
+        # concurrency — сколько consumer-потоков слушает очередь.
+        # Одновременно в работе ≤ concurrency × prefetch сообщений.
+        concurrency: ${MQ_RABBIT_CONCURRENCY:2}
+        max-concurrency: ${MQ_RABBIT_MAX_CONCURRENCY:4}
+        # ручной ack: коммит только после успешной обработки (этап 3)
+        acknowledge-mode: manual
 #   (publisher confirms работают на уровне AMQP-протокола в ConfirmingPublisher —
 #    см. app.mq.confirm-timeout ниже; свойство spring.rabbitmq.publisher-confirm-type
 #    не используется)
@@ -37,7 +54,11 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        # Этап 8E: metrics — processing time, lag, queue depth, error/retry rate
+        include: health,info,metrics
+  endpoint:
+    health:
+      show-details: always
 
 logging:
   level:
@@ -50,12 +71,31 @@ app:
       max-retries: 3      # сколько раз перепослать после первой неудачи
       backoff-base: 1s    # задержка = base * 2^attempt -> 1s, 2s, 4s
     confirm-timeout: 5s   # ожидание подтверждения публикации (RabbitMQ confirms / Kafka acks=all)
-  # Этап 5: выбор транспорта событий — включается ровно один.
-  # Дефолт — RabbitMQ (этапы 3-4); Kafka включается профилем "kafka" ниже.
-  rabbitmq:
-    enabled: true
-  kafka:
-    enabled: false
+    # ==================== Этап 8E: backpressure (Kafka) ====================
+    # Ограничение параллелизма consumer'а: max.poll.records — сколько
+    # записей за poll() (меньше — чаще ack, ниже пиковая нагрузка на БД),
+    # fetch-настройки — сколько брокер отдаёт за запрос, concurrency —
+    # сколько consumer-потоков (не больше числа партиций топика).
+    consumer:
+      rabbit:
+        prefetch: 10
+        concurrency: 2
+        max-concurrency: 4
+      kafka:
+        concurrency: 2          # ≤ числа партиций orders.events (3)
+        max-poll-records: 50
+        fetch-min-bytes: 1      # отдавай сразу
+        fetch-max-wait-ms: 500  # но не чаще, чем раз в 500 мс
+        max-partition-fetch-bytes: 1048576
+    # Этап 8E: период выборки lag (Kafka) и глубины очереди (Rabbit)
+    metrics:
+      sampler-interval: 15s
+    # Этап 5: выбор транспорта событий — включается ровно один.
+    # Дефолт — RabbitMQ (этапы 3-4); Kafka включается профилем "kafka" ниже.
+    rabbitmq:
+      enabled: true
+    kafka:
+      enabled: false
 
 ---
 # Kafka-режим (этап 5):

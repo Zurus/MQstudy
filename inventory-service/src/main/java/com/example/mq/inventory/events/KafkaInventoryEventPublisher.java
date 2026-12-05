@@ -1,5 +1,6 @@
 package com.example.mq.inventory.events;
 
+import com.example.mq.common.EventEnvelopeCodec;
 import com.example.mq.common.InventoryFailedEvent;
 import com.example.mq.common.InventoryReservedEvent;
 import com.example.mq.common.KafkaConstants;
@@ -44,6 +45,8 @@ public class KafkaInventoryEventPublisher implements InventoryEventPublisher {
     private final KafkaTemplate<String, String> kafka;
     private final ObjectMapper objectMapper;
     private final MqProperties properties;
+    /** Этап 8D: тело сообщения — конверт (eventId/eventType/eventVersion/…/payload). */
+    private final EventEnvelopeCodec codec;
 
     public KafkaInventoryEventPublisher(KafkaTemplate<String, String> kafka,
                                         ObjectMapper objectMapper,
@@ -51,6 +54,7 @@ public class KafkaInventoryEventPublisher implements InventoryEventPublisher {
         this.kafka = kafka;
         this.objectMapper = objectMapper;
         this.properties = properties;
+        this.codec = new EventEnvelopeCodec(objectMapper);
     }
 
     @Override
@@ -66,7 +70,8 @@ public class KafkaInventoryEventPublisher implements InventoryEventPublisher {
     private void publish(String type, java.util.UUID orderId, Object event) {
         String json;
         try {
-            json = objectMapper.writeValueAsString(event);
+            // Этап 8D: тело — конверт EventEnvelope, не голое событие
+            json = codec.encode(type, event);
         } catch (JsonProcessingException e) {
             throw new EventPublishException("Cannot serialize " + type + " to JSON: "
                     + e.getMessage(), e);

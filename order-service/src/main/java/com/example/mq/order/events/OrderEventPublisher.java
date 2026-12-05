@@ -1,6 +1,7 @@
 package com.example.mq.order.events;
 
 import com.example.mq.common.OrderCancelledEvent;
+import com.example.mq.common.OrderConfirmedEvent;
 import com.example.mq.common.OrderCreatedEvent;
 import com.example.mq.common.OrderFailedEvent;
 import com.example.mq.common.OrderPaidEvent;
@@ -23,6 +24,10 @@ import com.example.mq.common.OrderPaidEvent;
  * saga упала до оплаты, компенсация платежа не нужна). OrderCancelled
  * теперь также инициирует компенсацию: payment-service по нему
  * возвращает средства (PaymentRefunded).
+ *
+ * <p>Этап 8D (версионирование событий): добавлен {@link #publishOrderConfirmed}
+ * — ПЕРВЫЙ НОВЫЙ тип события (eventType) с версии 1; существующие
+ * consumer'ы не знают его и безопасно игнорируют (UNKNOWN_EVENT_TYPE).
  */
 public interface OrderEventPublisher {
 
@@ -35,4 +40,11 @@ public interface OrderEventPublisher {
 
     /** Этап 8: saga сбилась до оплаты — функциональных потребителей нет. */
     void publishOrderFailed(OrderFailedEvent event);
+
+    /**
+     * Этап 8D: новый тип события (OrderConfirmed, v1) — saga happy path
+     * завершена (платёж + инвентарь). Старые consumer'ы его не знают
+     * и игнорируют — добавление eventType несовместимым не является.
+     */
+    void publishOrderConfirmed(OrderConfirmedEvent event);
 }

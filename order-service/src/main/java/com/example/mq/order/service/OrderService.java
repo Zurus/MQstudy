@@ -3,6 +3,7 @@ package com.example.mq.order.service;
 import com.example.mq.common.InventoryFailedEvent;
 import com.example.mq.common.InventoryReservedEvent;
 import com.example.mq.common.OrderCancelledEvent;
+import com.example.mq.common.OrderConfirmedEvent;
 import com.example.mq.common.OrderCreatedEvent;
 import com.example.mq.common.OrderFailedEvent;
 import com.example.mq.common.OrderPaidEvent;
@@ -202,6 +203,11 @@ public class OrderService {
 
         order.markConfirmed();
         repository.save(order);
+        // Этап 8D: новый тип события (OrderConfirmed, v1) — фиксация
+        // happy path в event-ленте (аудит/аналитика); старые consumer'ы
+        // его не знают и безопасно игнорируют (UNKNOWN_EVENT_TYPE).
+        orderEvents.publishOrderConfirmed(OrderConfirmedEvent.forOrder(
+                order.getId(), event.correlationId()));
         log.info("Order {} CONFIRMED (saga happy path complete: payment + inventory "
                         + "reserved). correlationId={}",
                 order.getId(), event.correlationId());

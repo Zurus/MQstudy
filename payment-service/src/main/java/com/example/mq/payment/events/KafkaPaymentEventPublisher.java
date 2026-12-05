@@ -1,5 +1,6 @@
 package com.example.mq.payment.events;
 
+import com.example.mq.common.EventEnvelopeCodec;
 import com.example.mq.common.KafkaConstants;
 import com.example.mq.common.MqProperties;
 import com.example.mq.common.PaymentCompletedEvent;
@@ -45,6 +46,8 @@ public class KafkaPaymentEventPublisher {
     private final KafkaTemplate<String, String> kafka;
     private final ObjectMapper objectMapper;
     private final MqProperties properties;
+    /** Этап 8D: тело сообщения — конверт (eventId/eventType/eventVersion/…/payload). */
+    private final EventEnvelopeCodec codec;
 
     public KafkaPaymentEventPublisher(KafkaTemplate<String, String> kafka,
                                       ObjectMapper objectMapper,
@@ -52,6 +55,7 @@ public class KafkaPaymentEventPublisher {
         this.kafka = kafka;
         this.objectMapper = objectMapper;
         this.properties = properties;
+        this.codec = new EventEnvelopeCodec(objectMapper);
     }
 
     public void publishPaymentCompleted(PaymentCompletedEvent event) {
@@ -67,7 +71,8 @@ public class KafkaPaymentEventPublisher {
         String key;
         String json;
         try {
-            json = objectMapper.writeValueAsString(event);
+            // Этап 8D: тело — конверт EventEnvelope, не голое событие
+            json = codec.encode(type, event);
         } catch (JsonProcessingException e) {
             // Непредвиденная ситуация: record сериализуется всегда.
             throw new EventPublishException("Cannot serialize " + type + " to JSON: "

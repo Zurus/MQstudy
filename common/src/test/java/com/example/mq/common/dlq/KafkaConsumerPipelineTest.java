@@ -1,5 +1,7 @@
 package com.example.mq.common.dlq;
 
+import com.example.mq.common.EventEnvelopeCodec;
+import com.example.mq.common.OrderCreatedEvent;
 import com.example.mq.common.KafkaConstants;
 import com.example.mq.common.MqProperties;
 import com.example.mq.common.errors.EventPublishException;
@@ -51,7 +53,23 @@ import static org.mockito.Mockito.when;
  *   <li>DLT не подтверждена -> НЕ ack (redelivery); после N неудач -> drop +
  *       ack (партиция не блокируется);</li>
  *   <li>DLT-запись несёт исходные заголовки (x-event-type) + x-dl-* —
- *       это нужно replay.</li>
+ *       это нужно replay.
+ * </ul>
+ *
+ * <p>Этап 8D (processVersioned — формат конверта + проверка версии):
+ * <ul>
+ *   <li>конверт текущей версии (OrderCreated v3, с channel) -> handler, ack;</li>
+ *   <li>конверт предыдущей версии (v2, без channel) -> handler
+ *       (backward compatibility);</li>
+ *   <li>плоский legacy-JSON эпохи 5-8C (без payload, без eventVersion) ->
+ *       handler (старые сообщения в топиках/DLQ читаются);</li>
+ *   <li>неизвестная/несовместимая eventVersion (v99) -> REJECT: DLQ
+ *       (UNSUPPORTED_EVENT_VERSION), handler не запускается, ack после DLT;</li>
+ *   <li>нарушение контракта конверта (нет eventId / eventType не совпадает
+ *       с заголовком) -> DLQ (SCHEMA_VIOLATION);</li>
+ *   <li>битое тело конверта (не JSON / payload не объект) -> DLQ
+ *       (INVALID_JSON);</li>
+ *   <li>payload не по классу схемы -> DLQ (SCHEMA_VIOLATION).</li>
  * </ul>
  */
 @ExtendWith(MockitoExtension.class)
@@ -63,7 +81,7 @@ class KafkaConsumerPipelineTest {
     @Mock
     private Acknowledgment ack;
 
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    private final ObjectMapper objectMapper = EventEnvelopeCodec.defaultMapper();
     private final MqProperties properties = new MqProperties();
     private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
     private final DlqMetrics metrics = new DlqMetrics(registry);
@@ -82,7 +100,7 @@ class KafkaConsumerPipelineTest {
         properties.getRetry().setMaxRetries(2);
         properties.getRetry().setBackoffBase(java.time.Duration.ofMillis(1));
         properties.getDlt().setMaxPublishFailures(3);
-        pipeline = new KafkaConsumerPipeline(kafka, properties, metrics, dlt);
+        pipeline = new KafkaConsumerPipeline(kafka, properties, metrics, dlt, objectMapper);
         lenient().when(kafka.send(any(ProducerRecord.class)))
                 .thenReturn(CompletableFuture.completedFuture(
                         org.mockito.Mockito.mock(SendResult.class)));
@@ -387,5 +405,248 @@ class KafkaConsumerPipelineTest {
         assertThat(metrics.processedCount(topic, DlqMetrics.Outcome.DUPLICATE)).isEqualTo(1);
         assertThat(metrics.processedTotal(topic)).isEqualTo(4);
         assertThat(metrics.errorRate("empty.topic")).isEqualByComparingTo("0");
+    }
+
+    // ==================== ЭТАП 8D: processVersioned ====================
+
+    private static String envelopeJson(String type, Integer version, String payload) {
+        StringBuilder sb = new StringBuilder("{");
+        sb.append("\"eventId\":\"11111111-1111-1111-1111-111111111111\",");
+        sb.append("\"eventType\":\"").append(type).append("\",");
+        if (version != null) {
+            sb.append("\"eventVersion\":").append(version).append(",");
+        }
+        sb.append("\"occurredAt\":\"2026-12-05T10:00:00Z\",");
+        sb.append("\"correlationId\":\"corr-8d\",");
+        sb.append("\"payload\":").append(payload);
+        sb.append("}");
+        return sb.toString();
+    }
+
+    @Test
+    void processVersioned_currentVersionEnvelope_handlerRuns() throws Exception {
+        // producer публикует конверт текущей версии (v3, c channel)
+        OrderCreatedEvent v3 = OrderCreatedEvent.forOrder(
+                UUID.fromString("11111111-1111-1111-1111-111111111111"),
+                "customer-1", new java.math.BigDecimal("100.00"),
+                "product-1", 1, "web", "corr-8d");
+        String value = new EventEnvelopeCodec(objectMapper)
+                .encode("OrderCreated", v3);
+        ConsumerRecord<String, String> r = record("OrderCreated", value);
+
+        StringBuilder seen = new StringBuilder();
+        pipeline.processVersioned(r, ack, "OrderCreated", OrderCreatedEvent.class,
+                e -> EventValidation.first(
+                        EventValidation.required("eventId", e.eventId()),
+                        EventValidation.required("orderId", e.orderId())),
+                null,
+                e -> seen.append(e.orderId()).append("/").append(e.channel()));
+
+        assertThat(seen.toString()).isEqualTo(v3.orderId() + "/web");
+        verify(ack).acknowledge();
+        verify(kafka, never()).send(any(ProducerRecord.class));
+        assertThat(metrics.processedCount(topic, DlqMetrics.Outcome.SUCCESS)).isEqualTo(1);
+    }
+
+    @Test
+    void processVersioned_previousVersionWithoutNewField_isProcessed() {
+        // v2: без channel (опциональное поле добавлено в v3) — старый producer
+        String value = "{\"eventId\":\"22222222-2222-2222-2222-222222222222\",\"eventType\":\"OrderCreated\",\"eventVersion\":2,"
+                + "\"occurredAt\":\"2026-12-05T10:00:00Z\",\"correlationId\":\"corr-8d\","
+                + "\"payload\":{\"orderId\":\"66666666-6666-6666-6666-666666666666\",\"customerId\":\"c1\",\"amount\":100.00,"
+                + "\"productId\":\"product-1\",\"quantity\":1}}";
+        ConsumerRecord<String, String> r = record("OrderCreated", value);
+
+        StringBuilder seen = new StringBuilder();
+        pipeline.processVersioned(r, ack, "OrderCreated", OrderCreatedEvent.class,
+                null, null,
+                e -> seen.append(e.eventVersion()).append(":").append(e.channel()));
+
+        // consumer читает предыдущую версию: channel отсутствует (null),
+        // событие обработано как текущее
+        assertThat(seen.toString()).isEqualTo("2:null");
+        verify(ack).acknowledge();
+        verify(kafka, never()).send(any(ProducerRecord.class));
+    }
+
+    @Test
+    void processVersioned_oldestVersion_v1_isProcessed() {
+        // v1 (этапы 2-7): только orderId/customerId/amount
+        String value = "{\"eventId\":\"33333333-3333-3333-3333-333333333333\",\"eventType\":\"OrderCreated\",\"eventVersion\":1,"
+                + "\"occurredAt\":\"2026-12-05T10:00:00Z\",\"correlationId\":\"corr-8d\","
+                + "\"payload\":{\"orderId\":\"77777777-7777-7777-7777-777777777777\",\"customerId\":\"c1\",\"amount\":50.00}}";
+        ConsumerRecord<String, String> r = record("OrderCreated", value);
+
+        StringBuilder seen = new StringBuilder();
+        pipeline.processVersioned(r, ack, "OrderCreated", OrderCreatedEvent.class,
+                null, null,
+                e -> seen.append(e.eventVersion()).append(":").append(e.productId()));
+
+        assertThat(seen.toString()).isEqualTo("1:null");
+        verify(ack).acknowledge();
+    }
+
+    @Test
+    void processVersioned_legacyFlatJson_before8d_isProcessed() {
+        // плоский формат эпохи 5-8C: без payload, без eventVersion,
+        // поля в теле — сообщения «до» 8D остаются читаемыми
+        String value = "{\"eventId\":\"44444444-4444-4444-4444-444444444444\",\"eventType\":\"OrderCreated\","
+                + "\"orderId\":\"44444444-4444-4444-4444-444444444444\",\"customerId\":\"c1\",\"amount\":70.00,"
+                + "\"occurredAt\":\"2026-12-05T09:00:00Z\",\"correlationId\":\"corr-l\"}";
+        ConsumerRecord<String, String> r = record("OrderCreated", value);
+
+        StringBuilder seen = new StringBuilder();
+        pipeline.processVersioned(r, ack, "OrderCreated", OrderCreatedEvent.class,
+                null, null,
+                e -> seen.append(e.eventId()).append(":").append(e.orderId()));
+
+        assertThat(seen.toString()).isEqualTo("44444444-4444-4444-4444-444444444444:44444444-4444-4444-4444-444444444444");
+        verify(ack).acknowledge();
+        verify(kafka, never()).send(any(ProducerRecord.class));
+    }
+
+    @Test
+    void processVersioned_unknownVersion_rejectedToDlt() {
+        // неизвестная версия схемы (v99): consumer её не понимает — REJECT:
+        // DLQ (UNSUPPORTED_EVENT_VERSION), handler не запускается, ack после DLT
+        String value = envelopeJson("OrderCreated", 99, "{\"orderId\":\"o-x\"}");
+        ConsumerRecord<String, String> r = record("OrderCreated", value);
+        var handlerCalls = new java.util.concurrent.atomic.AtomicInteger();
+
+        pipeline.processVersioned(r, ack, "OrderCreated", OrderCreatedEvent.class,
+                null, null, e -> handlerCalls.incrementAndGet());
+
+        assertThat(handlerCalls.get()).isZero();
+        verify(ack).acknowledge(); // после подтверждения записи в DLT
+        ProducerRecord<String, String> dl = captureDlt();
+        assertThat(dl.topic()).isEqualTo(dlt);
+        assertThat(reason(dl).startsWith(DlqReasons.UNSUPPORTED_EVENT_VERSION)).isTrue();
+        assertThat(reason(dl)).contains("OrderCreated", "eventVersion=99", "1..3");
+        // исходный тип сохранён (для replay)
+        assertThat(new String(dl.headers().lastHeader(KafkaConstants.EVENT_TYPE_HEADER).value()))
+                .isEqualTo("OrderCreated");
+        assertThat(metrics.dlqEvents(dlt)).isEqualTo(1);
+    }
+
+    @Test
+    void processVersioned_tooOldVersion_rejectedToDlt() {
+        // версия ниже oldest (здесь oldest=1, проверим на PaymentCompleted: 0)
+        String value = envelopeJson("PaymentCompleted", 0, "{\"paymentId\":\"p1\"}");
+        ConsumerRecord<String, String> r = record("PaymentCompleted", value);
+
+        pipeline.processVersioned(r, ack, "PaymentCompleted",
+                com.example.mq.common.PaymentCompletedEvent.class,
+                null, null, e -> { });
+
+        verify(ack).acknowledge();
+        assertThat(reason(captureDlt()).startsWith(DlqReasons.UNSUPPORTED_EVENT_VERSION)).isTrue();
+    }
+
+    @Test
+    void processVersioned_contractViolation_missingEventId_goesToDlt() {
+        // нет обязательного поля eventId в конверте
+        String value = "{\"eventType\":\"OrderCreated\",\"eventVersion\":3,"
+                + "\"occurredAt\":\"2026-12-05T10:00:00Z\",\"correlationId\":\"corr-8d\","
+                + "\"payload\":{\"orderId\":\"o-x\"}}";
+        ConsumerRecord<String, String> r = record("OrderCreated", value);
+        var handlerCalls = new java.util.concurrent.atomic.AtomicInteger();
+
+        pipeline.processVersioned(r, ack, "OrderCreated", OrderCreatedEvent.class,
+                null, null, e -> handlerCalls.incrementAndGet());
+
+        assertThat(handlerCalls.get()).isZero();
+        verify(ack).acknowledge();
+        String rsn = reason(captureDlt());
+        assertThat(rsn.startsWith(DlqReasons.SCHEMA_VIOLATION)).isTrue();
+        assertThat(rsn).contains("eventId");
+    }
+
+    @Test
+    void processVersioned_contractViolation_missingOccurredAt_goesToDlt() {
+        // нет обязательного поля occurredAt в конверте
+        String value = "{\"eventId\":\"55555555-5555-5555-5555-555555555555\",\"eventType\":\"OrderCreated\",\"eventVersion\":3,"
+                + "\"correlationId\":\"corr-8d\",\"payload\":{\"orderId\":\"o-x\"}}";
+        ConsumerRecord<String, String> r = record("OrderCreated", value);
+
+        pipeline.processVersioned(r, ack, "OrderCreated", OrderCreatedEvent.class,
+                null, null, e -> { });
+
+        verify(ack).acknowledge();
+        assertThat(reason(captureDlt()).startsWith(DlqReasons.SCHEMA_VIOLATION)).isTrue();
+    }
+
+    @Test
+    void processVersioned_contractViolation_typeMismatchWithHeader_goesToDlt() {
+        // eventType в теле не совпадает с заголовком x-event-type
+        String value = envelopeJson("OrderPaid", 1, "{\"orderId\":\"o-x\"}");
+        ConsumerRecord<String, String> r = record("OrderCreated", value);
+
+        pipeline.processVersioned(r, ack, "OrderCreated", OrderCreatedEvent.class,
+                null, null, e -> { });
+
+        verify(ack).acknowledge();
+        String rsn = reason(captureDlt());
+        assertThat(rsn.startsWith(DlqReasons.SCHEMA_VIOLATION)).isTrue();
+        assertThat(rsn).contains("mismatch");
+    }
+
+    @Test
+    void processVersioned_notJson_goesToDltAsInvalidJson() {
+        ConsumerRecord<String, String> r = record("OrderCreated", "definitely not json");
+        var handlerCalls = new java.util.concurrent.atomic.AtomicInteger();
+
+        pipeline.processVersioned(r, ack, "OrderCreated", OrderCreatedEvent.class,
+                null, null, e -> handlerCalls.incrementAndGet());
+
+        assertThat(handlerCalls.get()).isZero();
+        verify(ack).acknowledge();
+        assertThat(reason(captureDlt()).startsWith(DlqReasons.INVALID_JSON)).isTrue();
+    }
+
+    @Test
+    void processVersioned_payloadNotAnObject_goesToDltAsInvalidJson() {
+        String value = "{\"eventId\":\"55555555-5555-5555-5555-555555555555\",\"eventType\":\"OrderCreated\",\"eventVersion\":3,"
+                + "\"occurredAt\":\"2026-12-05T10:00:00Z\",\"payload\":\"just a string\"}";
+        ConsumerRecord<String, String> r = record("OrderCreated", value);
+
+        pipeline.processVersioned(r, ack, "OrderCreated", OrderCreatedEvent.class,
+                null, null, e -> { });
+
+        verify(ack).acknowledge();
+        assertThat(reason(captureDlt()).startsWith(DlqReasons.INVALID_JSON)).isTrue();
+    }
+
+    @Test
+    void processVersioned_payloadDoesNotMatchSchema_goesToDltAsSchemaViolation() {
+        // версия поддерживается (3), но payload не соответствует классу схемы
+        // (orderId — строка вместо UUID)
+        String value = envelopeJson("OrderCreated", 3, "{\"orderId\":\"not-a-uuid\"}");
+        ConsumerRecord<String, String> r = record("OrderCreated", value);
+        var handlerCalls = new java.util.concurrent.atomic.AtomicInteger();
+
+        pipeline.processVersioned(r, ack, "OrderCreated", OrderCreatedEvent.class,
+                null, null, e -> handlerCalls.incrementAndGet());
+
+        assertThat(handlerCalls.get()).isZero();
+        verify(ack).acknowledge();
+        assertThat(reason(captureDlt()).startsWith(DlqReasons.SCHEMA_VIOLATION)).isTrue();
+    }
+
+    @Test
+    void processVersioned_envelopeSchemaAndBusinessChecksStillApply() {
+        // после проверки версии работают schema/business-валидаторы
+        // (amount <= 0 — бизнес-правило)
+        String value = envelopeJson("OrderCreated", 3,
+                "{\"orderId\":\"88888888-8888-8888-8888-888888888888\",\"amount\":-5}");
+        ConsumerRecord<String, String> r = record("OrderCreated", value);
+
+        pipeline.processVersioned(r, ack, "OrderCreated", OrderCreatedEvent.class,
+                e -> EventValidation.first(EventValidation.required("orderId", e.orderId())),
+                e -> e.amount() == null || e.amount().signum() > 0 ? null
+                        : "field amount must be > 0 (got " + e.amount() + ")",
+                e -> { });
+
+        verify(ack).acknowledge();
+        assertThat(reason(captureDlt()).startsWith(DlqReasons.BUSINESS_RULE_VIOLATION)).isTrue();
     }
 }

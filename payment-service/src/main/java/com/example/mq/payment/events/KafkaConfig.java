@@ -6,12 +6,15 @@ import com.example.mq.common.dlq.DlqMetrics;
 import com.example.mq.common.dlq.DlqReplayer;
 import com.example.mq.common.dlq.KafkaConsumerPipeline;
 import com.example.mq.common.dlq.KafkaDlqConfig;
+import com.example.mq.common.metrics.ConsumerMetrics;
+import com.example.mq.common.metrics.KafkaLagSampler;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -27,9 +30,11 @@ import org.springframework.kafka.core.DefaultKafkaProducerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.core.ProducerFactory;
 import org.springframework.kafka.listener.ContainerProperties;
+import org.springframework.scheduling.annotation.EnableScheduling;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Kafka-настройки payment-service (этап 5) — создаются ТОЛЬКО при
@@ -53,6 +58,9 @@ import java.util.Map;
 // Этап 8C: общая DLQ-поддержка (метрики + replay-контроллер из common);
 // DlqReplayer для DLT этого сервиса — бён ниже.
 @Import(KafkaDlqConfig.class)
+// Этап 8E: периодические метрики (lag/активные consumer'ы) — @Scheduled
+// в KafkaLagSampler работает только при включённом scheduling.
+@EnableScheduling
 public class KafkaConfig {
 
     @Bean
@@ -76,7 +84,8 @@ public class KafkaConfig {
 
     @Bean
     public ConsumerFactory<String, String> kafkaConsumerFactory(
-            @Value("${spring.kafka.bootstrap-servers}") String bootstrapServers) {
+            @Value("${spring.kafka.bootstrap-servers}") String bootstrapServers,
+            MqProperties properties) {
         Map<String, Object> props = new HashMap<>();
         props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
         // group id задаётся в @KafkaListener (groupId=PAYMENTS_CONSUMER_GROUP)
@@ -90,32 +99,81 @@ public class KafkaConfig {
         // Retry-цикл listener'а спит до ~7s — не даём container решить,
         // что consumer «завис» и запустить rebalance (дефолт 300s хватает)
         props.put(ConsumerConfig.MAX_POLL_INTERVAL_MS_CONFIG, 600_000);
+
+        // ==================== Этап 8E: ограничение параллелизма (backpressure) ====================
+        // max.poll.records — сколько записей за один poll(): меньше — чаще
+        // ack (lag растёт плавнее, ниже задержка подтверждения), больше —
+        // выше пиковая производительность (app.mq.consumer.kafka.max-poll-records)
+        props.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG,
+                properties.getConsumer().getKafka().getMaxPollRecords());
+        // fetch-настройки: сколько брокер отдаёт за запрос. fetch.min.bytes=1
+        // + fetch.max.wait.ms=500 — «не копим, отдавай сразу, но не чаще чем
+        // раз в 500мс»: плавный поток без мелкой частоты запросов.
+        // max.partition.fetch.bytes — потолок на партицию (1MiB).
+        props.put(ConsumerConfig.FETCH_MIN_BYTES_CONFIG,
+                properties.getConsumer().getKafka().getFetchMinBytes());
+        props.put(ConsumerConfig.FETCH_MAX_WAIT_MS_CONFIG,
+                properties.getConsumer().getKafka().getFetchMaxWaitMs());
+        props.put(ConsumerConfig.MAX_PARTITION_FETCH_BYTES_CONFIG,
+                properties.getConsumer().getKafka().getMaxPartitionFetchBytes());
         return new DefaultKafkaConsumerFactory<>(props);
     }
 
     @Bean
     public KafkaListenerContainerFactory<?> kafkaListenerContainerFactory(
-            ConsumerFactory<String, String> consumerFactory) {
+            ConsumerFactory<String, String> consumerFactory,
+            MqProperties properties) {
         ConcurrentKafkaListenerContainerFactory<String, String> factory =
                 new ConcurrentKafkaListenerContainerFactory<>();
         factory.setConsumerFactory(consumerFactory);
         // Ручной ack: коммит offset только явным Acknowledgment.acknowledge()
         factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL);
+        // Этап 8E: параллелизм consumer = N потоков, каждый со своей партицией.
+        // НЕ БОЛЬШЕ числа партиций (orders.events — 3): лишние потоки
+        // останутся без работы (см. README «Этап 8E: как выбрать concurrency»)
+        factory.setConcurrency(properties.getConsumer().getKafka().getConcurrency());
         return factory;
     }
 
     // ==================== Этап 8C: DLQ pipeline + replay ====================
 
     /**
+     * Этап 8E: метрики производительности consumer'а payment-service
+     * (processing time, error/retry rate; lag/active — через sampler ниже).
+     * Тег service — имя сервиса (фиксирован на экземпляр).
+     */
+    @Bean
+    public ConsumerMetrics consumerMetrics(MeterRegistry registry) {
+        return new ConsumerMetrics(registry, "payment-service");
+    }
+
+    /**
+     * Этап 8E: выборка consumer lag (endOffset - committedOffset) и числа
+     * активных consumer'ов группы payments-group; интервал —
+     * app.mq.metrics.sampler-interval (дефолт 15s).
+     */
+    @Bean
+    public KafkaLagSampler kafkaLagSampler(
+            @Value("${spring.kafka.bootstrap-servers}") String bootstrapServers,
+            ConsumerMetrics metrics) {
+        return new KafkaLagSampler(bootstrapServers, KafkaConstants.PAYMENTS_CONSUMER_GROUP,
+                Set.of(KafkaConstants.ORDERS_EVENTS_TOPIC), metrics);
+    }
+
+    /**
      * Общая линия обработки Kafka-сообщения (poison/DLQ/bounded retry) для
      * всех listener'ов payment-service; DLT — {@code orders.events.dlt}.
+     * Этап 8E: передаём ConsumerMetrics — пайплайн пишет processing time
+     * и error/retry rate.
      */
     @Bean
     public KafkaConsumerPipeline kafkaConsumerPipeline(KafkaTemplate<String, String> kafka,
                                                        MqProperties properties,
-                                                       DlqMetrics metrics) {
-        return new KafkaConsumerPipeline(kafka, properties, metrics,
-                KafkaConstants.ORDERS_EVENTS_DLT);
+                                                       DlqMetrics metrics,
+                                                       ConsumerMetrics consumerMetrics,
+                                                       ObjectMapper objectMapper) {
+        return new KafkaConsumerPipeline(kafka, properties, metrics, consumerMetrics,
+                KafkaConstants.ORDERS_EVENTS_DLT, objectMapper);
     }
 
     /**

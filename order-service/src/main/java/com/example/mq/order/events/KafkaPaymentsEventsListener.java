@@ -32,7 +32,8 @@ import java.nio.charset.StandardCharsets;
  * <p>Вся механика ошибки — в общем {@link KafkaConsumerPipeline} (common,
  * этап 8C): unknown-type / invalid JSON / schema / business rule /
  * retry-exhausted / non-retryable → DLT {@code payments.events.dlt};
- * чужой известный тип → skip+ack.
+ * чужой известный тип → skip+ack. Этап 8D: процессинг через конверт
+ * (processVersioned) — версия схемы проверяется по EventContracts.
  *
  * <p>Manual offset: ack только после успешной обработки (маркер eventId +
  * смена статуса + публикация — в одной транзакции, OrderService).
@@ -68,9 +69,8 @@ public class KafkaPaymentsEventsListener {
             return;
         }
         switch (type) {
-            case KafkaConstants.EVENT_PAYMENT_COMPLETED -> pipeline.process(record, ack,
-                    "PaymentCompleted",
-                    json -> objectMapper.readValue(json, PaymentCompletedEvent.class),
+            case KafkaConstants.EVENT_PAYMENT_COMPLETED -> pipeline.processVersioned(record, ack,
+                    "PaymentCompleted", PaymentCompletedEvent.class,
                     e -> EventValidation.first(
                             EventValidation.required("eventId", e.eventId()),
                             EventValidation.required("orderId", e.orderId()),
@@ -83,9 +83,8 @@ public class KafkaPaymentsEventsListener {
                                         + "correlationId={}",
                                 event.orderId(), event.paymentId(), event.correlationId());
                     });
-            case KafkaConstants.EVENT_PAYMENT_REFUNDED -> pipeline.process(record, ack,
-                    "PaymentRefunded",
-                    json -> objectMapper.readValue(json, PaymentRefundedEvent.class),
+            case KafkaConstants.EVENT_PAYMENT_REFUNDED -> pipeline.processVersioned(record, ack,
+                    "PaymentRefunded", PaymentRefundedEvent.class,
                     e -> EventValidation.first(
                             EventValidation.required("eventId", e.eventId()),
                             EventValidation.required("orderId", e.orderId()),

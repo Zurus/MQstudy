@@ -38,7 +38,8 @@ import java.nio.charset.StandardCharsets;
  *
  * <p>Механика ошибки — общий {@link KafkaConsumerPipeline} (этап 8C):
  * poison / unknown-type / retry-exhausted / non-retryable → DLT
- * {@code inventory.events.dlt}.
+ * {@code inventory.events.dlt}. Этап 8D: процессинг через конверт
+ * (processVersioned) — версия схемы проверяется по EventContracts.
  */
 @Component
 @ConditionalOnProperty(prefix = "app.kafka", name = "enabled", havingValue = "true")
@@ -68,9 +69,8 @@ public class KafkaInventoryEventsListener {
             return;
         }
         switch (type) {
-            case KafkaConstants.EVENT_INVENTORY_RESERVED -> pipeline.process(record, ack,
-                    "InventoryReserved",
-                    json -> objectMapper.readValue(json, InventoryReservedEvent.class),
+            case KafkaConstants.EVENT_INVENTORY_RESERVED -> pipeline.processVersioned(record, ack,
+                    "InventoryReserved", InventoryReservedEvent.class,
                     e -> EventValidation.first(
                             EventValidation.required("eventId", e.eventId()),
                             EventValidation.required("orderId", e.orderId())),
@@ -80,9 +80,8 @@ public class KafkaInventoryEventsListener {
                         log.info("InventoryReserved handled (offset committed): orderId={}, "
                                 + "correlationId={}", event.orderId(), event.correlationId());
                     });
-            case KafkaConstants.EVENT_INVENTORY_FAILED -> pipeline.process(record, ack,
-                    "InventoryFailed",
-                    json -> objectMapper.readValue(json, InventoryFailedEvent.class),
+            case KafkaConstants.EVENT_INVENTORY_FAILED -> pipeline.processVersioned(record, ack,
+                    "InventoryFailed", InventoryFailedEvent.class,
                     e -> EventValidation.first(
                             EventValidation.required("eventId", e.eventId()),
                             EventValidation.required("orderId", e.orderId()),

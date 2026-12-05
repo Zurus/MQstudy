@@ -81,7 +81,7 @@ class KafkaPaymentsEventsListenerTest {
         properties.getRetry().setBackoffBase(java.time.Duration.ofMillis(1));
         properties.getDlt().setMaxPublishFailures(3);
         var pipeline = new KafkaConsumerPipeline(kafka, properties, metrics,
-                KafkaConstants.PAYMENTS_EVENTS_DLT);
+                KafkaConstants.PAYMENTS_EVENTS_DLT, objectMapper);
         listener = new KafkaPaymentsEventsListener(inventoryService, pipeline, objectMapper);
         paymentCompletedEvent = PaymentCompletedEvent.forPayment(
                 UUID.randomUUID(), orderId, new BigDecimal("100.00"),

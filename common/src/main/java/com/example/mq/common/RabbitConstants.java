@@ -64,6 +64,9 @@ public final class RabbitConstants {
     /** Этап 8: saga-сбой заказа до оплаты (функциональных потребителей нет). */
     public static final String ORDER_FAILED_ROUTING_KEY = "order.failed";
 
+    /** Этап 8D: подтверждение заказа (saga happy path, новый тип события). */
+    public static final String ORDER_CONFIRMED_ROUTING_KEY = "order.confirmed";
+
     public static final String PAYMENT_COMPLETED_ROUTING_KEY = "payment.completed";
 
     /** Этап 8: возврат средств (компенсация; функциональных потребителей нет). */

@@ -4,21 +4,30 @@ import com.example.mq.payment.simulator.PaymentSimulator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.util.Map;
+
 /**
- * Учебные хуки для детерминированных сбоев (тесты, ручное демо).
- * Аналог chaos-инженерии для «платёжного шлюза» (этап 3 — два режима):
+ * Учебные хуки для детерминированных сбоев и ЗАМЕДЛЕНИЯ (тесты, ручное демо).
+ * Аналог chaos-инженерии для «платёжного шлюза» (этап 3 — два режима,
+ * этап 8E — медленный шлюз):
  *
  * <ul>
  *   <li>{@code /internal/simulator/fail-all} — шлюз временно недоступен
  *       ({@code TransientException} -> retry с backoff -> DLQ);</li>
  *   <li>{@code /internal/simulator/decline-all} — шлюз отклоняет платёж
- *       ({@code NonRetryableException} -> сразу DLQ, платёж FAILED).</li>
+ *       ({@code NonRetryableException} -> сразу DLQ, платёж FAILED);</li>
+ *   <li><b>Этап 8E:</b> {@code /internal/simulator/slowdown?ms=2000} — шлюз
+ *       медленный (каждый платёж занимает ms миллисекунд): медленный
+ *       consumer, рост lag/глубины очереди, backpressure (см. README «Этап 8E»).</li>
  * </ul>
  */
 @RestController
@@ -59,5 +68,37 @@ public class SimulatorController {
     public void clearDeclineAll() {
         simulator.clearDeclineAll();
         log.info("Simulator: payments will no longer be declined");
+    }
+
+    // ==================== Этап 8E: медленный шлюз (backpressure) ====================
+
+    /**
+     * Включить искусственное замедление: каждый платёж будет занимать
+     * {@code ms} миллисекунд (медленный consumer). Например:
+     * {@code curl -X POST 'localhost:8081/internal/simulator/slowdown?ms=2000'}.
+     */
+    @PostMapping("/slowdown")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void slowDown(@RequestParam(defaultValue = "2000") long ms) {
+        simulator.slowDown(ms);
+    }
+
+    /** Отключить замедление (шлюз снова мгновенный). */
+    @DeleteMapping("/slowdown")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void clearSlowDown() {
+        simulator.clearSlowDown();
+    }
+
+    /**
+     * Текущее состояние симулятора (для мониторинга и load-скрипта):
+     * {@code {"gatewayDown":bool, "declineAll":bool, "gatewayDelayMs":n}}.
+     */
+    @GetMapping("/state")
+    public ResponseEntity<Map<String, Object>> state() {
+        return ResponseEntity.ok(Map.of(
+                "gatewayDown", simulator.isGatewayDown(),
+                "declineAll", simulator.isDeclineAll(),
+                "gatewayDelayMs", simulator.gatewayDelayMs()));
     }
 }

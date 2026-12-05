@@ -1,10 +1,15 @@
 package com.example.mq.common.dlq;
 
+import com.example.mq.common.EventContracts;
+import com.example.mq.common.EventEnvelope;
+import com.example.mq.common.EventEnvelopeCodec;
 import com.example.mq.common.KafkaConstants;
 import com.example.mq.common.MqProperties;
 import com.example.mq.common.errors.EventPublishException;
 import com.example.mq.common.errors.NonRetryableException;
 import com.example.mq.common.errors.TransientException;
+import com.example.mq.common.metrics.ConsumerMetrics;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.slf4j.Logger;
@@ -91,6 +96,13 @@ public class KafkaConsumerPipeline {
     private final MqProperties properties;
     private final DlqMetrics metrics;
     private final String dltTopic;
+    /** Этап 8D: кодирование/декодирование конверта событий. */
+    private final EventEnvelopeCodec codec;
+    /**
+     * Этап 8E: метрики производительности (processing time, error/retry rate).
+     * Может быть null (старый конструктор без метрик) — finish() учитывает.
+     */
+    private final ConsumerMetrics consumerMetrics;
 
     /**
      * Неудачные попытки публикации В DLT по записи (topic-partition-offset).
@@ -98,14 +110,35 @@ public class KafkaConsumerPipeline {
      */
     private final Map<String, AtomicInteger> dltPublishFailures = new ConcurrentHashMap<>();
 
+    /**
+     * Этап 8E: конструктор с метриками производительности (processing time,
+     * error/retry rate) — бэны сервисов передают общий для сервиса
+     * {@link ConsumerMetrics} (тег service).
+     */
     public KafkaConsumerPipeline(KafkaTemplate<String, String> kafka,
                                  MqProperties properties,
                                  DlqMetrics metrics,
-                                 String dltTopic) {
+                                 ConsumerMetrics consumerMetrics,
+                                 String dltTopic,
+                                 ObjectMapper objectMapper) {
         this.kafka = kafka;
         this.properties = properties;
         this.metrics = metrics;
+        this.consumerMetrics = consumerMetrics;
         this.dltTopic = dltTopic;
+        this.codec = new EventEnvelopeCodec(objectMapper);
+    }
+
+    /**
+     * Конструктор без 8E-метрик (тесты/совместимость): processing time и
+     * error/retry rate не считаются, остальная механика идентична.
+     */
+    public KafkaConsumerPipeline(KafkaTemplate<String, String> kafka,
+                                 MqProperties properties,
+                                 DlqMetrics metrics,
+                                 String dltTopic,
+                                 ObjectMapper objectMapper) {
+        this(kafka, properties, metrics, null, dltTopic, objectMapper);
     }
 
     /**
@@ -116,6 +149,7 @@ public class KafkaConsumerPipeline {
                             String name, Parser<E> parser,
                             Validator<E> schema, Validator<E> business,
                             Consumer<E> handler) {
+        long startNanos = System.nanoTime();
         E event;
         try {
             event = parser.parse(record.value());
@@ -125,14 +159,122 @@ public class KafkaConsumerPipeline {
                             + "Sending to DLT {} (value preview: {})",
                     record.topic(), record.key(), record.offset(),
                     e.toString(), dltTopic, preview(record.value()));
+            finish(name, startNanos, "error", DlqReasons.INVALID_JSON);
+            toDlt(record, ack, DlqReasons.INVALID_JSON, e.getMessage());
+            return;
+        }
+        handleParsed(record, ack, name, event, schema, business, handler);
+    }
+
+    /**
+     * Этап 8D: обработка события в формате КОНВЕРТА с проверкой ВЕРСИИ
+     * схемы. Полная проверка входа: конверт -> контракт -> версия -> payload.
+     *
+     * <p>Порядок (первая неудачная — причина в DLQ):
+     * <ol>
+     *   <li>тело — JSON-объект, payload — объект (иначе INVALID_JSON);
+     *   <li>контракт конверта: eventId/occurredAt обязательны, eventType
+     *       совпадает с x-event-type (иначе SCHEMA_VIOLATION);
+     *   <li>ВЕРСИЯ: eventVersion в диапазоне [oldest, current] из
+     *       {@link EventContracts}; иначе — REJECT + ERROR-лог + DLQ
+     *       (UNSUPPORTED_EVENT_VERSION, без retry: повтор той же записи
+     *       ничего не изменит);
+     *   <li>payload -> класс схемы (иначе SCHEMA_VIOLATION);
+     *   <li>общий хвост {@link #handleParsed}: schema/business, retry, handler.
+     * </ol>
+     *
+     * <p>Понимает и новый конверт, и старый плоский JSON (5-8C): сообщения
+     * «до» 8D в топиках/DLQ остаются читаемыми (backward compatibility).
+     *
+     * @param expectedType x-event-type из заголовка (dispatch уже проверил,
+     *                     что тип в словаре)
+     * @param eventClass   класс схемы payload'а текущей версии
+     */
+    public <E> void processVersioned(ConsumerRecord<String, String> record,
+                                     Acknowledgment ack,
+                                     String expectedType,
+                                     Class<E> eventClass,
+                                     Validator<E> schema, Validator<E> business,
+                                     Consumer<E> handler) {
+        long startNanos = System.nanoTime();
+        // 1) декодирование конверта (не JSON / payload не объект -> INVALID_JSON)
+        EventEnvelope env;
+        try {
+            env = codec.decode(record.value(), expectedType);
+        } catch (EventEnvelopeCodec.InvalidEventException e) {
+            log.error("POISON record in {} (key={}, offset={}): cannot parse event "
+                            + "envelope: {}. Sending to DLT {} (value preview: {})",
+                    record.topic(), record.key(), record.offset(), e.getMessage(),
+                    dltTopic, preview(record.value()));
+            finish(expectedType, startNanos, "error", DlqReasons.INVALID_JSON);
             toDlt(record, ack, DlqReasons.INVALID_JSON, e.getMessage());
             return;
         }
 
+        // 2) контракт конверта: обязательные поля + согласованность типа
+        String contractError = EventEnvelopeCodec.validateEnvelope(env, expectedType);
+        if (contractError != null) {
+            log.error("CONTRACT VIOLATION in {} (key={}, offset={}): {}. Sending to DLT {}",
+                    record.topic(), record.key(), record.offset(), contractError, dltTopic);
+            finish(expectedType, startNanos, "error", DlqReasons.SCHEMA_VIOLATION);
+            toDlt(record, ack, DlqReasons.SCHEMA_VIOLATION, contractError);
+            return;
+        }
+
+        // 3) версия схемы: вне [oldest, current] -> reject + DLQ + ERROR-лог
+        EventContracts.VersionStatus status =
+                EventContracts.versionStatus(env.eventType(), env.eventVersion());
+        if (status == EventContracts.VersionStatus.UNKNOWN_TYPE) {
+            // defensive: dispatch уже отфильтровал неизвестные типы
+            log.error("UNKNOWN event type '{}' in {} (key={}, offset={}). Sending to DLT {}",
+                    env.eventType(), record.topic(), record.key(), record.offset(), dltTopic);
+            finish(expectedType, startNanos, "error", DlqReasons.UNKNOWN_EVENT_TYPE);
+            toDlt(record, ack, DlqReasons.UNKNOWN_EVENT_TYPE,
+                    "unknown event type: " + env.eventType());
+            return;
+        }
+        if (status == EventContracts.VersionStatus.UNSUPPORTED) {
+            log.error("UNSUPPORTED event version in {} (key={}, offset={}): {} has "
+                            + "eventVersion={} while this consumer supports {}. "
+                            + "Rejecting: sending to DLT {}",
+                    record.topic(), record.key(), record.offset(), env.eventType(),
+                    env.eventVersion(), EventContracts.supportedRange(env.eventType()), dltTopic);
+            finish(expectedType, startNanos, "error", DlqReasons.UNSUPPORTED_EVENT_VERSION);
+            toDlt(record, ack, DlqReasons.UNSUPPORTED_EVENT_VERSION,
+                    env.eventType() + " eventVersion=" + env.eventVersion()
+                            + " (" + EventContracts.supportedRange(env.eventType()) + ")");
+            return;
+        }
+
+        // 4) payload -> класс схемы (битое/чужое тело -> SCHEMA_VIOLATION)
+        E event;
+        try {
+            event = codec.toEvent(env, eventClass);
+        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            log.error("SCHEMA VIOLATION in {} (key={}, offset={}): payload does not match "
+                            + "{} v{}: {}. Sending to DLT {}",
+                    record.topic(), record.key(), record.offset(), env.eventType(),
+                    env.effectiveVersion(), e.getOriginalMessage(), dltTopic);
+            finish(expectedType, startNanos, "error", DlqReasons.SCHEMA_VIOLATION);
+            toDlt(record, ack, DlqReasons.SCHEMA_VIOLATION, e.getOriginalMessage());
+            return;
+        }
+
+        // 5) общий хвост: schema/business -> retry -> handler
+        handleParsed(record, ack, expectedType, event, schema, business, handler);
+    }
+
+    /** Общий хвост конвейера: schema -> business -> handler с bounded retry. */
+    private <E> void handleParsed(ConsumerRecord<String, String> record, Acknowledgment ack,
+                                  String name, E event,
+                                  Validator<E> schema, Validator<E> business,
+                                  Consumer<E> handler) {
+        long startNanos = System.nanoTime();
         String schemaError = safeValidate(schema, event);
         if (schemaError != null) {
             log.error("SCHEMA VIOLATION in {} (key={}, offset={}): {}. Sending to DLT {}",
                     record.topic(), record.key(), record.offset(), schemaError, dltTopic);
+            finish(name, startNanos, "error", DlqReasons.SCHEMA_VIOLATION);
             toDlt(record, ack, DlqReasons.SCHEMA_VIOLATION, schemaError);
             return;
         }
@@ -141,6 +283,7 @@ public class KafkaConsumerPipeline {
         if (businessError != null) {
             log.error("BUSINESS RULE VIOLATION in {} (key={}, offset={}): {}. Sending to DLT {}",
                     record.topic(), record.key(), record.offset(), businessError, dltTopic);
+            finish(name, startNanos, "error", DlqReasons.BUSINESS_RULE_VIOLATION);
             toDlt(record, ack, DlqReasons.BUSINESS_RULE_VIOLATION, businessError);
             return;
         }
@@ -154,18 +297,24 @@ public class KafkaConsumerPipeline {
                 handler.accept(event);
                 metrics.recordProcessed(record.topic(), DlqMetrics.Outcome.SUCCESS);
                 ack.acknowledge();
+                finish(name, startNanos, "success", null);
                 return;
             } catch (TransientException | DataAccessException | EventPublishException e) {
                 if (attempt < maxRetries) {
                     long delayMs = properties.getRetry().backoffMillis(attempt);
                     log.warn("Transient error ({}), in-memory retry {}/{} in {}ms",
                             e.getMessage(), attempt + 1, maxRetries, delayMs);
+                    // Этап 8E: повторная попытка — в метрику retry rate
+                    if (consumerMetrics != null) {
+                        consumerMetrics.recordRetry();
+                    }
                     sleep(delayMs);
                     continue;
                 }
                 log.error("Retries exhausted ({} retries, last error: {}): sending {} "
                                 + "to DLT {}",
                         maxRetries, e.getMessage(), name, dltTopic);
+                finish(name, startNanos, "error", DlqReasons.RETRY_EXHAUSTED);
                 toDlt(record, ack, DlqReasons.RETRY_EXHAUSTED,
                         "retries exhausted: " + e.getMessage());
                 return;
@@ -173,6 +322,7 @@ public class KafkaConsumerPipeline {
                 log.error("Non-retryable error while processing {} ({}): {}. Sending to DLT {} "
                                 + "immediately",
                         name, record.key(), e.getMessage(), dltTopic);
+                finish(name, startNanos, "error", DlqReasons.NON_RETRYABLE);
                 toDlt(record, ack, DlqReasons.NON_RETRYABLE, e.getMessage());
                 return;
             } catch (Exception e) {
@@ -180,9 +330,26 @@ public class KafkaConsumerPipeline {
                 log.error("UNEXPECTED error while processing {} ({}): treating as "
                                 + "non-retryable, sending to DLT {}",
                         name, record.key(), dltTopic, e);
+                finish(name, startNanos, "error", DlqReasons.UNEXPECTED);
                 toDlt(record, ack, DlqReasons.UNEXPECTED, e.toString());
                 return;
             }
+        }
+    }
+
+    /**
+     * Этап 8E: фиксация времени обработки одного сообщения (от входа в
+     * конвейер до ack/DLT — включая bounded retry-задержки) и, при ошибке,
+     * счётчика ошибок (тип — код причины DLQ).
+     */
+    private void finish(String name, long startNanos, String result, String errorType) {
+        if (consumerMetrics == null) {
+            return;
+        }
+        consumerMetrics.recordProcessing(name, result,
+                Duration.ofNanos(System.nanoTime() - startNanos));
+        if (errorType != null) {
+            consumerMetrics.recordError(errorType);
         }
     }
 
@@ -206,6 +373,9 @@ public class KafkaConsumerPipeline {
                         + "vocabulary. Sending to DLT {} (value preview: {})",
                 type, record.topic(), record.key(), record.offset(), dltTopic,
                 preview(record.value()));
+        if (consumerMetrics != null) {
+            consumerMetrics.recordError(DlqReasons.UNKNOWN_EVENT_TYPE);
+        }
         toDlt(record, ack, DlqReasons.UNKNOWN_EVENT_TYPE, "unknown event type: " + type);
     }
 

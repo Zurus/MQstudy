@@ -1,9 +1,13 @@
 package com.example.mq.payment.events;
 
 import com.example.mq.common.MqProperties;
+import com.example.mq.common.RabbitConstants;
+import com.example.mq.common.metrics.ConsumerMetrics;
+import com.example.mq.common.metrics.RabbitConsumerSampler;
 import com.example.mq.common.publishing.ConfirmingPublisher;
 import com.example.mq.common.rabbit.RabbitTopology;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.amqp.rabbit.connection.ConnectionFactory;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.amqp.support.converter.Jackson2JsonMessageConverter;
@@ -13,6 +17,9 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
+import org.springframework.scheduling.annotation.EnableScheduling;
+
+import java.util.List;
 
 /**
  * AMQP-настройки payment-service (этапы 3-4).
@@ -34,6 +41,8 @@ import org.springframework.context.annotation.Import;
 @EnableConfigurationProperties(MqProperties.class)
 @Import(RabbitTopology.class)
 @ConditionalOnProperty(prefix = "app.rabbitmq", name = "enabled", havingValue = "true", matchIfMissing = true)
+// Этап 8E: периодическая выборка глубины очереди/активных consumer'ов
+@EnableScheduling
 public class RabbitConfig {
 
     @Bean
@@ -57,5 +66,28 @@ public class RabbitConfig {
                                                    MqProperties properties,
                                                    ObjectMapper objectMapper) {
         return new ConfirmingPublisher(connectionFactory, properties, objectMapper);
+    }
+
+    // ==================== Этап 8E: метрики backpressure (RabbitMQ) ====================
+
+    /**
+     * Этап 8E: метрики consumer'а payment-service (RabbitMQ-режим):
+     * глубина очереди payments.order-created (mq.queue.depth), активные
+     * consumer'ы (mq.consumer.active), processing time/error/retry rate.
+     * Prefetch/concurrency задаются spring.rabbitmq.listener.simple.*
+     * в application.yml (basic.qos — backpressure на уровне клиента).
+     */
+    @Bean
+    public ConsumerMetrics consumerMetrics(MeterRegistry registry) {
+        return new ConsumerMetrics(registry, "payment-service");
+    }
+
+    /** Выборка глубины очереди (AMQP messageCount) раз в sampler-interval. */
+    @Bean
+    public RabbitConsumerSampler rabbitConsumerSampler(ConnectionFactory connectionFactory,
+                                                       org.springframework.amqp.rabbit.listener.RabbitListenerEndpointRegistry registry,
+                                                       ConsumerMetrics metrics) {
+        return new RabbitConsumerSampler(connectionFactory, registry,
+                List.of(RabbitConstants.ORDER_CREATED_QUEUE), metrics);
     }
 }

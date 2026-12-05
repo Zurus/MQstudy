@@ -126,9 +126,10 @@ public class KafkaConfig {
     @Bean
     public KafkaConsumerPipeline kafkaConsumerPipeline(KafkaTemplate<String, String> kafka,
                                                        MqProperties properties,
-                                                       DlqMetrics metrics) {
+                                                       DlqMetrics metrics,
+                                                       ObjectMapper objectMapper) {
         return new KafkaConsumerPipeline(kafka, properties, metrics,
-                KafkaConstants.PAYMENTS_EVENTS_DLT);
+                KafkaConstants.PAYMENTS_EVENTS_DLT, objectMapper);
     }
 
     /** Инспекция/replay DLT payments.events.dlt (см. DlqReplayer). */

@@ -1,6 +1,7 @@
 package com.example.mq.order.outbox;
 
 import com.example.mq.common.OrderCancelledEvent;
+import com.example.mq.common.OrderConfirmedEvent;
 import com.example.mq.common.OrderCreatedEvent;
 import com.example.mq.common.OrderFailedEvent;
 import com.example.mq.common.OrderPaidEvent;
@@ -149,6 +150,7 @@ public class OutboxRelay {
                 case ORDER_PAID -> sender.send((OrderPaidEvent) event);
                 case ORDER_CANCELLED -> sender.send((OrderCancelledEvent) event);
                 case ORDER_FAILED -> sender.send((OrderFailedEvent) event);
+                case ORDER_CONFIRMED -> sender.send((OrderConfirmedEvent) event);
             }
         } catch (EventPublishException | org.apache.kafka.common.KafkaException e) {
             // брокер НЕ подтвердил — событие ещё не «ушло»; повторяем.
