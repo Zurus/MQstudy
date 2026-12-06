@@ -7,6 +7,7 @@ import io.micrometer.core.instrument.Tags;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.EnumMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
@@ -179,5 +180,18 @@ public class DlqMetrics {
     public Long dlqSize(String dltTopic) {
         Supplier<Long> s = sizeSuppliers.get(dltTopic);
         return s == null ? null : s.get();
+    }
+
+    /**
+     * Этап 8F: снимок размеров ВСЕХ зарегистрированных DLT-топиков
+     * (topic -&gt; размер; null, если брокера в момент запроса нет).
+     * Используется GET /internal/recovery — сводка «где копятся мёртвые».
+     */
+    public Map<String, Long> dlqSizes() {
+        Map<String, Long> out = new LinkedHashMap<>();
+        for (Map.Entry<String, Supplier<Long>> e : sizeSuppliers.entrySet()) {
+            out.put(e.getKey(), e.getValue().get());
+        }
+        return out;
     }
 }

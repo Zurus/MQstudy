@@ -7,6 +7,7 @@ import com.example.mq.common.OrderFailedEvent;
 import com.example.mq.common.OrderPaidEvent;
 import com.example.mq.common.errors.EventPublishException;
 import com.example.mq.common.errors.TransientException;
+import com.example.mq.common.metrics.OutboxMetrics;
 import com.example.mq.order.persistence.OutboxEntryRepository;
 import com.example.mq.order.simulator.OutboxFaultSimulator;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -59,6 +60,7 @@ public class OutboxRelay {
     private final ObjectMapper objectMapper;
     private final OutboxProperties properties;
     private final OutboxFaultSimulator faultSimulator;
+    private final OutboxMetrics metrics;
 
     /** Учебный «stop the world» (тесты/демо): relay не трогает таблицу. */
     private final AtomicBoolean paused = new AtomicBoolean(false);
@@ -67,12 +69,14 @@ public class OutboxRelay {
                        OrderEventSender sender,
                        ObjectMapper objectMapper,
                        OutboxProperties properties,
-                       OutboxFaultSimulator faultSimulator) {
+                       OutboxFaultSimulator faultSimulator,
+                       OutboxMetrics metrics) {
         this.outbox = outbox;
         this.sender = sender;
         this.objectMapper = objectMapper;
         this.properties = properties;
         this.faultSimulator = faultSimulator;
+        this.metrics = metrics;
     }
 
     @Scheduled(fixedDelayString = "${app.outbox.poll-interval:500ms}")
@@ -154,6 +158,7 @@ public class OutboxRelay {
             }
         } catch (EventPublishException | org.apache.kafka.common.KafkaException e) {
             // брокер НЕ подтвердил — событие ещё не «ушло»; повторяем.
+            metrics.recordPublishFailure();
             if (entry.getRetryCount() + 1 >= properties.getMaxRetries()) {
                 entry.markFailed();
                 outbox.save(entry);
@@ -179,6 +184,7 @@ public class OutboxRelay {
 
         entry.markProcessed(Instant.now());
         outbox.save(entry);
+        metrics.recordPublishSuccess();
         log.info("Outbox record id={} (event={}, aggregate={}) published and marked PROCESSED",
                 id, entry.getEventType(), entry.getAggregateId());
         return true;

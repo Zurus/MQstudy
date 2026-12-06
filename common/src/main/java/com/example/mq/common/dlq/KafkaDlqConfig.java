@@ -1,12 +1,17 @@
 package com.example.mq.common.dlq;
 
+import com.example.mq.common.metrics.RecoveryMetrics;
+import com.example.mq.common.recovery.RecoveryController;
+import com.example.mq.common.recovery.RecoveryStatusProvider;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
 
 import java.util.List;
 
@@ -43,5 +48,28 @@ public class KafkaDlqConfig {
     public DlqReplayController dlqReplayController(List<DlqReplayer> replayers,
                                                    DlqMetrics metrics) {
         return new DlqReplayController(replayers, metrics);
+    }
+
+    // ==================== Этап 8F: recovery ====================
+
+    /** Метрики восстановления процесса (starts/uptime); создаётся раз на процесс. */
+    @Bean
+    @ConditionalOnMissingBean
+    public RecoveryMetrics recoveryMetrics(MeterRegistry registry) {
+        return new RecoveryMetrics(registry);
+    }
+
+    /**
+     * Сводка восстановления GET /internal/recovery: процесс + размеры DLT
+     * (DlqMetrics, если есть) + компоненты сервиса (RecoveryStatusProvider —
+     * например outbox в order-service). Пустой список провайдеров допустим.
+     */
+    @Bean
+    @ConditionalOnMissingBean
+    public RecoveryController recoveryController(RecoveryMetrics recoveryMetrics,
+                                                 ObjectProvider<DlqMetrics> dlqMetrics,
+                                                 List<RecoveryStatusProvider> providers,
+                                                 Environment environment) {
+        return new RecoveryController(recoveryMetrics, dlqMetrics, providers, environment);
     }
 }

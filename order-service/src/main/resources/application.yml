@@ -37,7 +37,9 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        # Этап 8F: metrics — recovery-метрики (mq.recovery.*, mq.outbox.*)
+        # + lag/dlq (этапы 8C/8E)
+        include: health,info,metrics
 
 logging:
   level:

@@ -6,8 +6,14 @@ import com.example.mq.common.dlq.DlqMetrics;
 import com.example.mq.common.dlq.DlqReplayer;
 import com.example.mq.common.dlq.KafkaConsumerPipeline;
 import com.example.mq.common.dlq.KafkaDlqConfig;
+import com.example.mq.common.metrics.OutboxMetrics;
+import com.example.mq.order.outbox.OrderEventSender;
 import com.example.mq.order.outbox.OutboxProperties;
+import com.example.mq.order.outbox.OutboxReplayer;
+import com.example.mq.order.outbox.OutboxStatus;
+import com.example.mq.order.persistence.OutboxEntryRepository;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.producer.ProducerConfig;
@@ -215,5 +221,45 @@ public class KafkaConfig {
             MqProperties properties) {
         return new DlqReplayer(bootstrapServers, KafkaConstants.INVENTORY_EVENTS_DLT, kafka,
                 metrics, objectMapper, properties.getConfirmTimeout());
+    }
+
+    // ==================== Этап 8F: outbox recovery + replay ====================
+
+    /**
+     * Метрики восстановления outbox (mq.outbox.*): gauge'и pending/failed
+     * регистрируются сразу — supplier ходит в БД при каждом scrape, и
+     * «БД лежит» видно как null-значение метрики.
+     */
+    @Bean
+    public OutboxMetrics outboxMetrics(MeterRegistry registry, OutboxEntryRepository outbox) {
+        OutboxMetrics metrics = new OutboxMetrics(registry);
+        metrics.registerLastPublishGauge();
+        metrics.registerPendingGauge(() -> safeOutboxCount(outbox, OutboxStatus.PENDING));
+        metrics.registerFailedGauge(() -> safeOutboxCount(outbox, OutboxStatus.FAILED));
+        return metrics;
+    }
+
+    /**
+     * Replay необработанных outbox-записей (POST /internal/outbox/replay).
+     * Отдельный bean (не @Component) — чтобы зависимость от OutboxMetrics
+     * была явно в Kafka-конфигурации; работает параллельно с relay
+     * (гонка -> at-least-once -> идемпотентность consumer'а, этап 6).
+     */
+    @Bean
+    public OutboxReplayer outboxReplayer(OutboxEntryRepository outbox,
+                                         OrderEventSender sender,
+                                         ObjectMapper objectMapper,
+                                         OutboxProperties properties,
+                                         OutboxMetrics outboxMetrics) {
+        return new OutboxReplayer(outbox, sender, objectMapper, properties, outboxMetrics);
+    }
+
+    /** БД может быть недоступна в момент scrape — gauge возвращает null. */
+    private static Long safeOutboxCount(OutboxEntryRepository outbox, OutboxStatus status) {
+        try {
+            return outbox.countByStatus(status);
+        } catch (Exception e) {
+            return null;
+        }
     }
 }

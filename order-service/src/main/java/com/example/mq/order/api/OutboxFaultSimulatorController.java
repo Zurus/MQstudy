@@ -4,6 +4,7 @@ import com.example.mq.order.outbox.OutboxRelay;
 import com.example.mq.order.simulator.OutboxFaultSimulator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -30,9 +31,14 @@ import java.util.Locale;
  *       публикуются (без потерь);</li>
  *   <li>{@code DELETE ...fault/{point}} — снять сбой.</li>
  * </ul>
+ *
+ * <p>Только Kafka-режим: outbox/relay существуют только при
+ * {@code app.kafka.enabled=true} (в Rabbit-режиме бёна OutboxRelay нет —
+ * контроллер без условия ронял бы контекст).
  */
 @RestController
 @RequestMapping("/internal/outbox")
+@ConditionalOnProperty(prefix = "app.kafka", name = "enabled", havingValue = "true")
 public class OutboxFaultSimulatorController {
 
     private static final Logger log = LoggerFactory.getLogger(OutboxFaultSimulatorController.class);

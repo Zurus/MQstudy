@@ -1,14 +1,16 @@
 package com.example.mq.order.outbox;
 
+import com.example.mq.common.OrderCancelledEvent;
 import com.example.mq.common.OrderCreatedEvent;
 import com.example.mq.common.OrderPaidEvent;
-import com.example.mq.common.OrderCancelledEvent;
 import com.example.mq.common.errors.EventPublishException;
+import com.example.mq.common.metrics.OutboxMetrics;
 import com.example.mq.order.persistence.OutboxEntryRepository;
 import com.example.mq.order.simulator.OutboxFaultSimulator;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -54,6 +56,7 @@ class OutboxRelayTest {
     private ObjectMapper objectMapper;
     private OutboxProperties properties;
     private OutboxFaultSimulator faults;
+    private OutboxMetrics metrics;
     private OutboxRelay relay;
 
     private final UUID orderId = UUID.randomUUID();
@@ -69,7 +72,8 @@ class OutboxRelayTest {
         properties.setBackoffBase(Duration.ofSeconds(1));
         properties.setBatchSize(10);
         faults = new OutboxFaultSimulator();
-        relay = new OutboxRelay(outbox, sender, objectMapper, properties, faults);
+        metrics = new OutboxMetrics(new SimpleMeterRegistry());
+        relay = new OutboxRelay(outbox, sender, objectMapper, properties, faults, metrics);
     }
 
     private OutboxEntry pendingOrderCreated(long id) {

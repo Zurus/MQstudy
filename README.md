@@ -16,7 +16,7 @@ partitions/keys/consumer groups, идемпотентность, saga, набл�
 | **5** | **Apache Kafka: topics, partitions, key=orderId, consumer groups, manual offsets, DLT (профиль `kafka`, параллельно с RabbitMQ)** | ✅ |
 | **6** | **Идемпотентность в БД: маркер eventId (маркер + бизнес-операция в одной транзакции), три уровня защиты (consumer / business / DB-unique)** | ✅ |
 | **7** | **Transactional outbox (Kafka-режим: событие пишется в outbox в той же транзакции, что и заказ; relay публикует из outbox в Kafka, retry + backoff + FAILED)** | ✅ |
-| **8** | **Saga с компенсациями (choreography на Kafka: order + payment + inventory, заказ CONFIRMED / компенсация до CANCELLED) + 8B — конкурентная обработка и идемпотентность + 8C — poison messages, DLQ и безопасный replay + 8D — контракт и версионирование событий + 8E — backpressure, конкурентность и нагрузочное тестирование** | ✅ **текущий** |
+| **8** | **Saga с компенсациями (choreography на Kafka: order + payment + inventory, заказ CONFIRMED / компенсация до CANCELLED) + 8B — конкурентная обработка и идемпотентность + 8C — poison messages, DLQ и безопасный replay + 8D — контракт и версионирование событий + 8E — backpressure, конкурентность и нагрузочное тестирование + 8F — recovery, replay и восстановление после сбоев (Kafka/PostgreSQL/процессы)** | ✅ **текущий** |
 | 9 | Наблюдаемость: Micrometer, Prometheus, Grafana | ⏳ |
 | 10 | (опц.) финальная полировка | ⏳ |
 
@@ -3312,6 +3312,203 @@ curl -X POST localhost:8080/api/orders -H 'Content-Type: application/json' \
 
 ---
 
-**Этап 8 завершён (8, 8B, 8C, 8D, 8E).** Дальше по дорожной карте:
+## Этап 8F: recovery, replay и восстановление после сбоев
+
+Этап 8C показал, что **битые** сообщения не вешают систему (DLT + replay).
+Этап 8F отвечает на финальный вопрос надёжности: **что происходит, когда
+«лежат» сами компоненты — consumer'ы, producer'ы, Kafka, PostgreSQL —
+и как восстановить работу без потери и дублирования бизнес-эффектов**.
+
+Ключевое понимание: **новая транспортная «магия» не нужна**. Каждая
+надёжная деталь уже существует с этапов 5–8B (manual commit +
+`auto.offset.reset=earliest`, `acks=all`, идемпотентность по `eventId`,
+outbox, DLT). Этап 8F:
+
+1. **доказывает** сценарии восстановления E2E-тестами (Testcontainers:
+   реальные перезапуски Kafka/PostgreSQL/процессов);
+2. **даёт оператору инструменты**: сводку восстановления
+   (`/internal/recovery`), replay необработанных outbox-записей
+   (`/internal/outbox/replay`), outbox-метрики;
+3. **пишет runbook**: `docs/RUNBOOK-8F.md` — что делать, когда растёт
+   lag, когда DLQ не пуст, когда упал Kafka/БД и как безопасно
+   replay'ить.
+
+### Почему replay безопасен (одна строка)
+
+Delivery — **at-least-once** (offset коммитится после обработки; outbox
+публикует, пока брокер не подтвердит), а consumer'ы **идемпотентны по
+`eventId`** (маркеры `processed_*_events` + бизнес-ключи, этап 6).
+Replay = «ещё одна доставка того же `eventId`» → дубль гасит маркер.
+Единственное правило: **`eventId` при републикации не меняется**.
+
+### Сценарии восстановления (что доказывают тесты)
+
+| # | Сбой | Что происходит (проект переживает) | Восстановление |
+|---|---|---|---|
+| 1 | **Рестарт consumer'а** (процесс) | Сообщения копятся в Kafka (lag); offset закоммичен до рестарта | Запуск процесса → чтение с закоммиченного offset. **Без потерь и дублей** (тест `consumerRestart_…`) |
+| 2 | **Рестарт order-service** (producer + outbox) | Заказы в БД, PENDING-записи outbox лежат в таблице | Запуск → relay допубликует накопленное. **Без потерь и дублей** (тест `processRestart_consumerAndProducer_…`) |
+| 3 | **Сбой/рестарт Kafka** | Outbox-события **не теряются** (лежат в таблице, PENDING→FAILED с backoff); consumer'ы падают с ошибками | Брокер вернулся → relay/replay допубликует; consumer'ы продолжают с offset'а. **Без потерь и дублей** (тесты `kafkaRestart_…`, `kafkaDown_outboxNotLost_…`) |
+| 4 | **Сбой PostgreSQL** (у consumer'а) | Ошибка БД — transient: bounded retry → **DLT** (RETRY_EXHAUSTED), ack'ится, партиция не виснет | БД вернулась → **replay из DLT** → ровно один бизнес-эффект (тест `postgresRestart_…`). У order-service: `POST /orders` → 5xx, транзакция (заказ+outbox) катится целиком — **нет «фантомного события без заказа»** (тест `postgresDown_noPhantomRows_…`) |
+| 5 | **Потеря контакта с брокером** (короткая) | Kafka-клиент сам переподключается; rebalance → возможна краткая повторная доставка | Идемпотентность гасит; lag → 0 сам (описано в runbook, поведение клиента Kafka) |
+
+### Что нового (артефакты этапа)
+
+**1. Сводка восстановления — `GET /internal/recovery` (Kafka-режим, любой сервис).**
+
+`common` → `recovery/RecoveryController`: процесс (`service`, `startedAt`,
+`uptimeSeconds`), размеры всех DLT сервиса, и **компоненты** через
+расширяемый `RecoveryStatusProvider` (order-service регистрирует `outbox`:
+pending/failed/oldestPendingAt/relayPaused/lastPublishAt/publishFailures/replay).
+При недоступной БД значения `null` — сам по себе сигнал «БД мёртва».
+
+**2. Replay из outbox — order-service (этап 7 дал «мёртвые руки», 8F — операторский инструмент).**
+
+- `GET /internal/outbox/status` — сколько PENDING/FAILED, когда был
+  последний publish, paused ли relay;
+- `GET /internal/outbox/records?limit=N` — необработанные записи (id,
+  aggregateId, eventType, retryCount, превью payload);
+- `POST /internal/outbox/replay`, body `{"ids": [42], "includeFailed": false}`:
+  - PENDING — всегда (в обход backoff — осознанное действие оператора);
+  - FAILED — только с `includeFailed=true` (защита от «всё подряд»);
+  - PROCESSED — пропускаются (повторный replay — no-op);
+  - `eventId` в payload не меняется → consumer идемпотентен;
+  - при сбое публикации PENDING возвращается в retry-цикл relay'а,
+    FAILED остаётся FAILED.
+
+`OutboxReplayer` (order-service → outbox) + `OutboxReplayResult`.
+
+**3. Метрики восстановления (Micrometer, actuator `/actuator/metrics`).**
+
+| Метрика | Тип | Смысл |
+|---|---|---|
+| `mq.recovery.starts` | counter | 1 на время жизни процесса (сброс при рестарте — сам «сигнал рестарта» для Prometheus) |
+| `mq.recovery.uptime.seconds` | gauge | аптайм процесса |
+| `mq.outbox.pending` / `mq.outbox.failed` | gauge | накопление в outbox (null при мёртвой БД) |
+| `mq.outbox.last.publish.seconds` | gauge | когда relay последний раз дошёл до брокера |
+| `mq.outbox.publish.failures` | counter | неудачные публикации relay'а (брокер/сериализация) |
+| `mq.outbox.replay.operations` / `.records` / `.failed` | counter | активность операторского replay |
+
+**4. Runbook** — `docs/RUNBOOK-8F.md`: пульт восстановления (endpoint'ы +
+метрики), ситуации (lag растёт / DLQ не пуст / Kafka упал / БД упала /
+потеря контакта), плановые рестарты, безопасный порядок replay (DLT и
+outbox), «чего НЕ делать» (сброс offset'ов, смена eventId, удаление DLT),
+чек-лист «всё восстановилось».
+
+### Тесты этапа 8F
+
+Fast (без Docker, запускаются всегда):
+
+- **common** → `RecoveryMetricsTest` (7): `mq.recovery.starts`/uptime,
+  outbox-метрики (replay-счётчики, publish-сбои, last-publish, gauges),
+  сводка восстановления (с/без DLQ и компонентов);
+- **order-service** → `OutboxReplayerTest` (11): replay PENDING в
+  порядке id, replay по id, future-backoff не ждётся, FAILED — только
+  с includeFailed, повторный replay — no-op (idempotent), битый payload
+  → FAILED, publish-сбой (PENDING → retry-цикл, FAILED → остаётся),
+  replay-метрики.
+
+E2E (Testcontainers: `apache/kafka:3.7.0` + `postgres:16-alpine`,
+пропускаются без Docker-демона):
+
+- **payment-service** → `RecoveryIntegrationTest` (6):
+  - `consumerRestart_noEventLoss` — рестарт consumer-контейнера: все
+    события доставлены (заказы PAID, PaymentCompleted в топике);
+  - `consumerRestart_noDuplicates` — ровно один платёж/маркер/PaymentCompleted;
+  - `processRestart_consumerAndProducer_noLossNoDuplicates` — упали
+    payment-service И order-service: после рестарта без потерь и дублей;
+  - `kafkaRestart_noLossNoDuplicates` — рестарт Kafka: из outbox
+    допубликовано всё, дублей нет (eventId);
+  - `postgresRestart_noLoss_dlqReplayProcessesExactlyOnce` — БД
+    consumer'а упала: события в DLT (RETRY_EXHAUSTED), после
+    восстановления — replay из DLT → ровно один платёж;
+  - `recoverySummary_endpointAndMetrics` — `/internal/recovery` +
+    `mq.recovery.uptime.seconds`.
+- **order-service** → `OutboxReplayIntegrationTest` (5):
+  - `kafkaDown_outboxNotLost_replayAfterRecovery_publishes` — брокер
+    мёртв: запись доходит до FAILED, но payload с eventId цел; сводка
+    видит failed>0; replay (includeFailed) → PAID, событие ровно одно;
+  - `repeatReplay_isIdempotent_noDuplicates` — второй replay:
+    requested=0, новых публикаций нет, бизнес-состояние не изменилось;
+  - `pendingRecord_replayById_bypassesBackoff` — relay «лежит» (пауза),
+    оператор видит запись в `/records` и точечный replay [id];
+  - `postgresDown_noPhantomRows_newOrderWorksAfterRecovery` — БД мёртва:
+    POST → 5xx, заказа и outbox-записи НЕТ; после восстановления — штатно;
+  - `recoverySummary_healthyState_andMetricsExposed` — сводка с outbox-
+    компонентом и recovery-метрики в actuator'е.
+
+### Запуск и проверка (Kafka-режим)
+
+```bash
+# инфраструктура (Kafka + PostgreSQL):
+docker compose -f infra/docker-compose-kafka.yml up -d
+
+# сервисы (5 терминалов) с Kafka-профилем:
+#   order 8080, payment 8081, inventory 8082, notification 8083, audit 8084
+mvn -pl order-service spring-boot:run -Dspring-boot.run.profiles=kafka
+# …остальные аналогично (см. «Запуск» и «Этап 8E»)
+
+# «пульт восстановления»:
+curl -s localhost:8081/internal/recovery | jq .        # процесс + DLT
+curl -s localhost:8080/internal/outbox/status | jq .   # outbox order-service
+curl -s localhost:8080/internal/outbox/records | jq .  # необработанные
+
+# операторский replay:
+curl -s -X POST localhost:8080/internal/outbox/replay -H 'Content-Type: application/json' \
+  -d '{"includeFailed": true}'                          # outbox: всё
+curl -s -X POST localhost:8081/internal/dlq/orders.events.dlt/replay \
+  -H 'Content-Type: application/json' -d '{"eventIds": []}'  # DLT: всё
+
+# метрики:
+curl -s localhost:8080/actuator/metrics/mq.outbox.pending | jq .
+curl -s localhost:8081/actuator/metrics/mq.recovery.uptime.seconds | jq .
+```
+
+Пошаговые сценарии (lag, DLQ, сбой Kafka, сбой БД, рестарты) — в
+`docs/RUNBOOK-8F.md`.
+
+### Ограничения этапа 8F (осознанно НЕ сделано)
+
+- **DLT не чистится после replay** (append-only, как и в 8C): replay-
+  статус хранится в поле `replayed` записи; «закрытие инцидента» —
+  решение оператора (архивирование/отдельная таблица инцидентов —
+  кандидат на этап 10).
+- **Outbox replay и relay могут работать параллельно**: одна PENDING-
+  запись могут опубликовать оба (at-least-once) — дубль гасит
+  consumer-идемпотентность; пауза relay (`/internal/outbox/relay/pause`)
+  для «чистого» операторского replay существует.
+- **RabbitMQ-режим восстановления** не покрывается (там нет outbox/DLT-
+  replay — очередь брокера есть единственное место хранения событий).
+- **Автоматический replay** (например, «DLT не пуст и причина
+  RETRY_EXHAUSTED → replay сами») не сделан: это действие оператора
+  (runbook), авто-реплей битых записей опасен (рекурсия ошибок).
+- **Алертинг** (Prometheus rules,PagerDuty) — не здесь: метрики готовы,
+  правила — за рамками учебного проекта.
+
+### Критерии завершения этапа 8F
+
+- [x] Сценарии восстановления покрыты E2E-тестами: рестарт consumer'а
+  (без потерь/дублей), рестарт producer'а (outbox), сбой/рестарт Kafka
+  (события из outbox допубликованы, дублей нет), сбой PostgreSQL
+  (DLT + replay из DLT ровно один раз; атомарность «заказ+outbox»),
+  потеря контакта с брокером (описано + поведение клиента);
+- [x] DLQ-replay (8C) проверен на безопасность: повторный replay —
+  no-op, бизнес-эффект один;
+- [x] Новый replay для необработанных outbox-записей: PENDING всегда,
+  FAILED — только с подтверждением, точечный по id; повторный replay —
+  без дублей (idempotent);
+- [x] Идентичность replay: `eventId` не меняется, дубль гасит маркер
+  consumer'а (доказано E2E);
+- [x] Метрики восстановления: `mq.recovery.*`, `mq.outbox.*` (pending,
+  failed, last.publish, publish.failures, replay.*);
+- [x] Сводка восстановления `GET /internal/recovery` (процесс + DLT +
+  компоненты) + `/internal/outbox/status|records|replay`;
+- [x] Runbook `docs/RUNBOOK-8F.md`: lag, DLQ, сбой Kafka, сбой БД,
+  рестарты, безопасный replay, «чего не делать», чек-лист;
+- [x] Fast-тесты зелёные (RecoveryMetricsTest, OutboxReplayerTest +
+  все прежние); E2E-тесты с Docker-условием.
+
+---
+
+**Этап 8 завершён (8, 8B, 8C, 8D, 8E, 8F).** Дальше по дорожной карте:
 **этап 9 — Наблюдаемость** (Micrometer, Prometheus, Grafana — метрики
-этапа 8E лягут в дашборды), затем **этап 10 — финальная полировка**.
+этапов 8E/8F лягут в дашборды), затем **этап 10 — финальная полировка**.
