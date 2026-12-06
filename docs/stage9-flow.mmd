@@ -1,0 +1,40 @@
+flowchart LR
+  subgraph client["HTTP-клиент"]
+    C["запрос<br/>X-Correlation-Id (опц.)"]
+  end
+  subgraph svc["каждый сервис"]
+    F["CorrelationIdFilter<br/>(нет id → UUID, вернуть в ответ)"]
+    MDC["MDC [cid:...]<br/>logback-паттерн"]
+  end
+  subgraph prod["producer (order/payment/inventory)"]
+    P["Publisher<br/>ConfirmingPublisher / KafkaTemplate"]
+    PM["mq.producer.messages.sent<br/>только после подтверждения"]
+  end
+  subgraph broker["брокер"]
+    R[("RabbitMQ<br/>orders.exchange<br/>заголовок correlationId")]
+    K[("Kafka<br/>orders.events<br/>заголовок x-correlation-id")]
+  end
+  subgraph cons["consumer (payment/inventory/notification/audit)"]
+    L["Listener<br/>CorrelationContext.fromRabbit/fromKafka<br/>(заголовок → JSON-fallback)"]
+    CM["received → processed{outcome}<br/>process.time / errors / retries"]
+  end
+  subgraph dlq["сбои"]
+    DLQ[("DLQ / DLT<br/>mq.dlq.events{reason}<br/>mq.dlq.size")]
+  end
+  subgraph obs["наблюдаемость (профиль observability)"]
+    SAM["сэмплеры (15s):<br/>mq.kafka.lag / mq.queue.depth<br/>mq.consumer.active"]
+    ACT["/actuator/prometheus<br/>каждый сервис"]
+    PR[("Prometheus :9090")]
+    GF["Grafana :3000<br/>дашборд MQ Observability"]
+  end
+
+  C --> F --> MDC --> P
+  P -->|"confirm/ack → recordSent"| PM
+  P --> R
+  P --> K
+  R --> L
+  K --> L
+  L --> CM
+  L -->|"retry / non-retryable / poison"| DLQ
+  ACT --> PR --> GF
+  SAM --> ACT
