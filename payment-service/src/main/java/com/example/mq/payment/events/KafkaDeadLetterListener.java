@@ -1,6 +1,7 @@
 package com.example.mq.payment.events;
 
 import com.example.mq.common.KafkaConstants;
+import com.example.mq.common.observation.CorrelationContext;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.common.header.Header;
 import org.slf4j.Logger;
@@ -27,12 +28,18 @@ public class KafkaDeadLetterListener {
             groupId = "payments-dlt-group",
             containerFactory = "kafkaListenerContainerFactory")
     public void onDeadLetter(ConsumerRecord<String, String> record, Acknowledgment ack) {
-        log.error("Kafka DLT: dead OrderCreated in {} (key={}, source={}, reason={}): {}",
-                record.topic(), record.key(),
-                header(record, KafkaConstants.DL_SOURCE_TOPIC_HEADER),
-                header(record, KafkaConstants.DL_REASON_HEADER),
-                record.value());
-        ack.acknowledge();
+        // Этап 9: correlationId в MDC — строка DLQ-лога получает [cid:...]
+        CorrelationContext.begin(CorrelationContext.fromKafka(record.headers(), record.value()));
+        try {
+            log.error("Kafka DLT: dead OrderCreated in {} (key={}, source={}, reason={}): {}",
+                    record.topic(), record.key(),
+                    header(record, KafkaConstants.DL_SOURCE_TOPIC_HEADER),
+                    header(record, KafkaConstants.DL_REASON_HEADER),
+                    record.value());
+            ack.acknowledge();
+        } finally {
+            CorrelationContext.end();
+        }
     }
 
     private static String header(ConsumerRecord<String, String> record, String name) {

@@ -6,6 +6,8 @@ import com.example.mq.common.RabbitConstants;
 import com.example.mq.common.errors.EventPublishException;
 import com.example.mq.common.errors.NonRetryableException;
 import com.example.mq.common.errors.TransientException;
+import com.example.mq.common.metrics.ConsumerMetrics;
+import com.example.mq.common.observation.CorrelationContext;
 import com.example.mq.common.publishing.ConfirmingPublisher;
 import com.example.mq.order.service.OrderService;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -48,6 +50,11 @@ import java.io.IOException;
  *
  * <p><b>RabbitMQ-режим</b>: активен при {@code app.rabbitmq.enabled=true}
  * (дефолт); в Kafka-режиме его заменяет KafkaPaymentCompletedListener.
+ *
+ * <p>Этап 9: correlationId из AMQP-заголовка (fallback — поле JSON) попадает
+ * в MDC на время обработки (логи несут [cid:...]); метрики mq.consumer.*
+ * (received/processed/errors/retries + processing time) через ConsumerMetrics
+ * (может быть null — упрощённые тесты).
  */
 @Component
 @ConditionalOnProperty(prefix = "app.rabbitmq", name = "enabled", havingValue = "true", matchIfMissing = true)
@@ -59,19 +66,47 @@ public class PaymentCompletedListener {
     private final ConfirmingPublisher confirmingPublisher;
     private final ObjectMapper objectMapper;
     private final MqProperties properties;
+    /** Этап 9: метрики consumer'а (mq.consumer.*); null — без метрик (тесты). */
+    private final ConsumerMetrics consumerMetrics;
 
     public PaymentCompletedListener(OrderService orderService,
                                     ConfirmingPublisher confirmingPublisher,
                                     ObjectMapper objectMapper,
                                     MqProperties properties) {
+        this(orderService, confirmingPublisher, objectMapper, properties, null);
+    }
+
+    /** Этап 9: конструктор с ConsumerMetrics (инжектится из RabbitConfig). */
+    public PaymentCompletedListener(OrderService orderService,
+                                    ConfirmingPublisher confirmingPublisher,
+                                    ObjectMapper objectMapper,
+                                    MqProperties properties,
+                                    ConsumerMetrics consumerMetrics) {
         this.orderService = orderService;
         this.confirmingPublisher = confirmingPublisher;
         this.objectMapper = objectMapper;
         this.properties = properties;
+        this.consumerMetrics = consumerMetrics;
     }
 
-    @RabbitListener(queues = RabbitConstants.PAYMENT_COMPLETED_QUEUE, ackMode = "MANUAL")
+    @RabbitListener(queues = RabbitConstants.PAYMENT_COMPLETED_QUEUE, id = RabbitConstants.PAYMENT_COMPLETED_QUEUE, ackMode = "MANUAL")
     public void onPaymentCompleted(Message message, Channel channel) throws IOException {
+        // Этап 9: correlationId в MDC на всё время обработки (finally —
+        // обязательно: поток listener'а переиспользуется)
+        CorrelationContext.begin(CorrelationContext.fromRabbit(message));
+        if (consumerMetrics != null) {
+            consumerMetrics.recordReceived();
+        }
+        long startNanos = System.nanoTime();
+        try {
+            onPaymentCompletedInternal(message, channel, startNanos);
+        } finally {
+            CorrelationContext.end();
+        }
+    }
+
+    private void onPaymentCompletedInternal(Message message, Channel channel, long startNanos)
+            throws IOException {
         long deliveryTag = message.getMessageProperties().getDeliveryTag();
         int attempt = retryCount(message);
 
@@ -96,13 +131,15 @@ public class PaymentCompletedListener {
             log.info("Processed PaymentCompleted (basicAck): eventId={}, orderId={}, correlationId={}",
                     event.eventId(), event.orderId(), event.correlationId());
             channel.basicAck(deliveryTag, false);
+            recordProcessed("success", startNanos, null);
         } catch (TransientException | DataAccessException | EventPublishException e) {
-            onTransientError(channel, deliveryTag, message, event, attempt, e);
+            onTransientError(channel, deliveryTag, message, event, attempt, e, startNanos);
         } catch (NonRetryableException e) {
             log.error("Non-retryable error while processing PaymentCompleted (eventId={}, orderId={}, "
                             + "correlationId={}): {}. Rejecting to DLQ immediately (basicNack requeue=false)",
                     event.eventId(), event.orderId(), event.correlationId(), e.getMessage(), e);
             channel.basicNack(deliveryTag, false, false);
+            recordProcessed("error", startNanos, "non-retryable");
         } catch (Exception e) {
             // Неожиданная ошибка (NPE, баг и т.п.): повторять детерминированный сбой
             // бессмысленно — сразу в DLQ для разбора.
@@ -110,6 +147,20 @@ public class PaymentCompletedListener {
                     + "correlationId={}): treating as non-retryable, rejecting to DLQ",
                     event.eventId(), event.orderId(), event.correlationId(), e);
             channel.basicNack(deliveryTag, false, false);
+            recordProcessed("error", startNanos, "unexpected");
+        }
+    }
+
+    /** Этап 9: processing time + исход обработки (success/error). */
+    private void recordProcessed(String outcome, long startNanos, String errorType) {
+        if (consumerMetrics == null) {
+            return;
+        }
+        consumerMetrics.recordProcessing("PaymentCompleted", outcome,
+                java.time.Duration.ofNanos(System.nanoTime() - startNanos));
+        consumerMetrics.recordProcessed(outcome);
+        if (errorType != null) {
+            consumerMetrics.recordError(errorType);
         }
     }
 
@@ -119,7 +170,8 @@ public class PaymentCompletedListener {
      * «обработан» — переложен с задержкой); если исчерпаны — DLQ.
      */
     private void onTransientError(Channel channel, long deliveryTag, Message message,
-                                  PaymentCompletedEvent event, int attempt, Exception e)
+                                  PaymentCompletedEvent event, int attempt, Exception e,
+                                  long startNanos)
             throws IOException {
         int maxRetries = properties.getRetry().getMaxRetries();
         if (attempt < maxRetries) {
@@ -129,11 +181,15 @@ public class PaymentCompletedListener {
                     e.getMessage(), attempt + 1, maxRetries, delayMs,
                     event.eventId(), event.orderId(), event.correlationId());
             channel.basicAck(deliveryTag, false);
+            if (consumerMetrics != null) {
+                consumerMetrics.recordRetry();
+            }
         } else {
             log.error("Retries exhausted ({} retries, last error: {}): sending PaymentCompleted to DLQ. "
                             + "eventId={}, orderId={}, correlationId={}",
                     maxRetries, e.getMessage(), event.eventId(), event.orderId(), event.correlationId());
             channel.basicNack(deliveryTag, false, false);
+            recordProcessed("error", startNanos, "retries-exhausted");
         }
     }
 

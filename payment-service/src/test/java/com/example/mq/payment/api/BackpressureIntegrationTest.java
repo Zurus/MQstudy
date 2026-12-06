@@ -119,7 +119,7 @@ class BackpressureIntegrationTest {
                             "--app.mq.retry.backoff-base=100ms",
                             "--app.mq.retry.max-retries=2",
                             // выборка lag раз в 500мс — тесты видят рост/падение lag
-                            "--app.mq.metrics.sampler-interval=500ms",
+                            "--app.mq.metrics.sampler-interval=500",
                             // Этап 8E: ограниченный параллелизм (backpressure)
                             "--app.mq.consumer.kafka.concurrency=2",
                             "--app.mq.consumer.kafka.max-poll-records=50",

@@ -16,8 +16,8 @@ partitions/keys/consumer groups, идемпотентность, saga, набл�
 | **5** | **Apache Kafka: topics, partitions, key=orderId, consumer groups, manual offsets, DLT (профиль `kafka`, параллельно с RabbitMQ)** | ✅ |
 | **6** | **Идемпотентность в БД: маркер eventId (маркер + бизнес-операция в одной транзакции), три уровня защиты (consumer / business / DB-unique)** | ✅ |
 | **7** | **Transactional outbox (Kafka-режим: событие пишется в outbox в той же транзакции, что и заказ; relay публикует из outbox в Kafka, retry + backoff + FAILED)** | ✅ |
-| **8** | **Saga с компенсациями (choreography на Kafka: order + payment + inventory, заказ CONFIRMED / компенсация до CANCELLED) + 8B — конкурентная обработка и идемпотентность + 8C — poison messages, DLQ и безопасный replay + 8D — контракт и версионирование событий + 8E — backpressure, конкурентность и нагрузочное тестирование + 8F — recovery, replay и восстановление после сбоев (Kafka/PostgreSQL/процессы)** | ✅ **текущий** |
-| 9 | Наблюдаемость: Micrometer, Prometheus, Grafana | ⏳ |
+| **8** | **Saga с компенсациями (choreography на Kafka: order + payment + inventory, заказ CONFIRMED / компенсация до CANCELLED) + 8B — конкурентная обработка и идемпотентность + 8C — poison messages, DLQ и безопасный replay + 8D — контракт и версионирование событий + 8E — backpressure, конкурентность и нагрузочное тестирование + 8F — recovery, replay и восстановление после сбоев (Kafka/PostgreSQL/процессы)** | ✅ |
+| **9** | **Наблюдаемость: Micrometer-метрики (sent/received/processed/errors/retries/DLQ/processing time/lag/queue depth), correlationId (HTTP→RabbitMQ→Kafka→логи), Prometheus + Grafana (профиль `observability`)** | ✅ **текущий** |
 | 10 | (опц.) финальная полировка | ⏳ |
 
 Каждый этап — git-тег `stage-N`, независимо запускаемый, с зелёными тестами.
@@ -3509,6 +3509,221 @@ curl -s localhost:8081/actuator/metrics/mq.recovery.uptime.seconds | jq .
 
 ---
 
-**Этап 8 завершён (8, 8B, 8C, 8D, 8E, 8F).** Дальше по дорожной карте:
-**этап 9 — Наблюдаемость** (Micrometer, Prometheus, Grafana — метрики
-этапов 8E/8F лягут в дашборды), затем **этап 10 — финальная полировка**.
+## Этап 9: наблюдаемость — метрики, correlationId, Prometheus, Grafana
+
+### Зачем
+
+Этапы 2–8 дали надёжность (retry/DLQ/outbox/idempotency), но оператору
+нужен ответ на вопросы **до** инцидента: «сообщения обрабатываются?»,
+«накопился ли lag?», «куда делось сообщение с таким correlationId?». Событийные
+системы нельзя отлаживать по одному сервису — трассируется **поток событий**:
+HTTP-запрос → заказ → события → обработчики. Поэтому этап 9 даёт:
+
+1. **correlationId** — один идентификатор сквозного сценария, который живёт в
+   HTTP-заголовке, AMQP-заголовке, Kafka-заголовке, JSON-конверте события и в
+   строках логов (MDC). По нему из логов любого сервиса вытаскивается весь путь
+   одного заказа.
+2. **Метрики (Micrometer)** — счётчики и гейджи, общие для всех сервисов,
+   с тегами `service`/`destination`/`outcome`. Метрики — это данные, а не логи:
+   по ним строят графики и алерты.
+3. **Prometheus + Grafana** — сбор и визуализация через профиль Docker Compose
+   `observability`; дашборд `MQ Observability` provisions'ится автоматически.
+
+### correlationId: откуда берётся и куда течёт
+
+```
+HTTP-клиент ──X-Correlation-Id──▶ CorrelationIdFilter (каждый сервис)
+   │ нет заголовка → сервис генерирует UUID и возвращает его в ответе
+   ▼
+MDC {correlationId=...} на время запроса → логback-паттерн печатает [cid:...]
+   ▼
+Производитель пишет correlationId в:
+  • Kafka-заголовок  x-correlation-id
+  • AMQP-заголовок   correlationId
+  • JSON-конверт события (поле correlationId) — запасной канал для replay/DLQ
+   ▼
+Потребитель: CorrelationContext.fromKafka()/fromRabbit()
+  приоритет: заголовок брокера → JSON-конверт → null (лог без cid)
+  → MDC на время обработки (finally обязательно: поток listener'а переиспользуется)
+```
+
+Ключевые классы (модуль `common`):
+
+- `observation.CorrelationContext` — MDC: `begin/end/current`, `fromKafka`,
+  `fromRabbit`, `fromJson` (мягкий парсер — битый JSON не ломает обработку);
+- `observation.CorrelationIdFilter` — HTTP-фильтр (авторегистрация через
+  `ObservabilityAutoConfiguration`, `@ConditionalOnWebApplication`);
+- `logback-spring.xml` — общий паттерн
+  `... [cid:%X{correlationId:-}] ...`: одна строка лога несёт сервис,
+  поток и correlationId.
+
+Имена заголовков зафиксированы: `KafkaConstants.CORRELATION_ID_HEADER =
+"x-correlation-id"`, `RabbitConstants.CORRELATION_ID_HEADER = "correlationId"`,
+HTTP `X-Correlation-Id`.
+
+### Метрики (имена, теги, кто пишет)
+
+| Метрика | Тип | Теги | Пишет |
+|---|---|---|---|
+| `mq.consumer.messages.received` | counter | `service`, `queue`\|`topic` | каждый consumer при получении сообщения |
+| `mq.consumer.processed` | counter | + `outcome` = success / duplicate / retried / dlq_non_retryable / dlq_retry_exhausted / dlq_poison / dlq_shutdown / dlq_other | ровно один раз на сообщение (успех или DLQ) |
+| `mq.consumer.process.time` | timer | `event_type`, `result` | длительность обработки |
+| `mq.consumer.errors` | counter | `error_type` = transient / non_retryable / poison / unexpected | ошибки обработки |
+| `mq.consumer.retries` | counter | | retry (AMQP requeue / Kafka reprocess) |
+| `mq.consumer.active` | gauge | | активные AMQP-коннекты (RabbitConsumerSampler) |
+| `mq.queue.depth` | gauge | `queue` | глубина очереди RabbitMQ (queue.info) |
+| `mq.kafka.lag` | gauge | `topic`, `partition` | consumer lag Kafka (конец-локальный offset) |
+| `mq.producer.messages.sent` | counter | `service`, `destination` | только после подтверждения брокера (confirm / Kafka acks) |
+| `mq.dlq.events` | counter | `topic`\|`queue`, `reason` | прилетевшие в DLQ/DLT сообщения (8C/8F) |
+| `mq.dlq.size` | gauge | `topic` | размер DLT Kafka (8F) |
+| `mq.outbox.pending / .failed / .last.publish / .publish.failures / .replay.*` | | | outbox (этап 7/8F) |
+| `mq.recovery.*` | | | uptime, DLT (8F) |
+
+Сэмплеры (всплеск — раз в 15 с, `@EnableScheduling` в сервисах):
+
+- `KafkaLagSampler` — lag по партициям (только Kafka-режим);
+- `RabbitConsumerSampler` — `mq.queue.depth` + `mq.consumer.active` (только
+  Rabbit-режим). Оба пишут в ConsumerMetrics сервиса; сбой брокера — только
+  WARN-лог, метрики не обновляются (значение «застывает» — само по себе
+  сигнал: свежесамплы отсутствуют).
+
+**Принцип:** producer-метрики растут только после подтверждения брокера
+(нет «отправлено, но потеряно»), consumer `recordProcessed` вызывается ровно
+один раз на сообщение — поэтому `received = success + duplicate + retried +
+всё, что в DLQ`, и любой разрыв равенства — инцидент.
+
+### Запуск: Prometheus + Grafana (профиль `observability`)
+
+```bash
+# 1. инфраструктура (всё) + наблюдаемость:
+docker compose --profile postgres --profile rabbitmq --profile observability up -d
+# (Kafka-режим: --profile kafka вместо --profile rabbitmq)
+
+# 2. сервисы — как обычно (5 терминалов или background),
+#    метрики уже в application.yml: /actuator/prometheus открыт во всех 5.
+
+# 3. открыть:
+#    Grafana:      http://localhost:3000   (admin / admin)
+#    Prometheus:   http://localhost:9090  (Targets — все 5 сервисов UP)
+```
+
+Всё конфигурируется файлами (без UI):
+
+- `infra/observability/prometheus.yml` — 5 job'ов
+  (`host.docker.internal:8080..8084`, интервал 10 с);
+- `infra/observability/grafana/provisioning/...` — datasource Prometheus
+  и дашборд `infra/observability/grafana/dashboards/mq-observability.json`
+  (13 панелей) провиженся автоматически — после старта Grafana он уже
+  на вкладке Dashboards.
+
+Сервисы работают на хосте (не в Docker), поэтому targets используют
+`host.docker.internal` — на macOS/Windows это работает из коробки; на Linux
+добавьте в `/etc/hosts`: `127.0.0.1 host.docker.internal`.
+
+### Что смотреть (дежурный минимум)
+
+Grafana-дашборд **MQ Observability**:
+
+1. **Received / Sent rate** (по сервисам и destinations) — «пульс» системы:
+   если received упал при живом producer'е — consumer-проблема;
+2. **Processed by outcome** — доля success; рост duplicate/retried —
+   идемпотентность справляется, но есть дубли/повторы;
+3. **Errors + DLQ events by reason** — любые не-ноль здесь — инцидент;
+4. **Processing time (p50/p95)** — деградация производительности;
+5. **Kafka lag (по партициям)** — единственный надёжный индикатор
+   «успевает ли consumer» в Kafka-режиме; рост во времени = consumer не
+   успевает (backpressure, 8E) или упал;
+6. **Queue depth + Active consumers** — то же для RabbitMQ; depth растёт,
+   а consumers = 0 — listener-контейнер умер/не поднялся;
+7. **Outbox pending/failed** — producer не может отдать события в Kafka.
+
+Prometheus-запросы (http://localhost:9090 → Graph):
+
+```promql
+# события/сек по сервисам
+sum by (service) (rate(mq_consumer_messages_received_total[1m]))
+# lag по партициям
+topk(5, mq_kafka_lag)
+# глубина очередей
+topk(5, mq_queue_depth)
+# DLQ-события (причина — в теге reason)
+sum by (reason) (increase(mq_dlq_events_total[5m]))
+# доля дублей (идемпотентность срабатывает)
+sum(rate(mq_consumer_processed_total{outcome="duplicate"}[1m]))
+  / sum(rate(mq_consumer_processed_total[1m]))
+```
+
+Логи: в любой строке каждого сервиса есть `[cid:<id>]`; один и тот же id
+будет в HTTP-логe order-service, в логе publisher'а, в логе consumer'а
+payment/inventory/notification/audit — так читается весь путь заказа:
+
+```bash
+# из консоли/файлов логов (сервисы поднимаются в консоли):
+#   grep "cid:1f9c..." order-service.log payment-service.log ...
+# или из тестов: E2E ObservabilityIntegrationTest ловит логи ListAppender'ом
+#   и утверждает, что строки обработчика несут correlationId.
+```
+
+### Поведение при деградации
+
+- **Grafana/Prometheus не запущены** — сервисы не знают и не нуждаются: метрики
+  живут в JVM, `/actuator/prometheus` просто не запрашивается. Наблюдаемость
+  — опциональная периферия (профиль compose), ядро (брокер + БД) не
+  затрагивается;
+- **брокер недоступен** — сэмплеры пишут WARN (не exception-шторм),
+  gauge-метрики застывают на последнем значении; `mq.producer.messages.sent`
+  не растёт (нет confirm'ов), `mq.consumer.errors`/retries растут;
+- **MDC-утечка невозможна по построению**: `CorrelationContext.end()` в
+  `finally` во всех listeners (AMQP- и Kafka-пайплайне) и в HTTP-фильтре;
+- **битый correlationId в сообщении** — `fromJson` возвращает null (мягкий
+  парсер), сообщение обрабатывается как без cid.
+
+### Тесты этапа 9
+
+Unit (без Docker):
+
+- `common/.../observation/CorrelationContextTest` — fromKafka (заголовок,
+  JSON-fallback, null), fromRabbit (то же), fromJson (битый JSON → null),
+  MDC begin/end/current;
+- `common/.../observation/CorrelationIdFilterTest` — возврат клиентского id,
+  генерация UUID, MDC очищен после ошибки;
+- `common/.../metrics/ProducerMetricsTest` — счётчики по destination,
+  тег service + description (для Grafana-легенд);
+- `common/.../dlq/KafkaConsumerPipelineTest` — +3: Kafka-заголовок → MDC +
+  `received`; нет заголовка → JSON-fallback; MDC очищен после ошибки;
+- `order-service .../KafkaOrderEventPublisherTest` — заголовок
+  `x-correlation-id` у исходящего + `sent` после ack;
+- `payment-service .../OrderCreatedListenerTest` — +3: AMQP-заголовок → MDC
+  во время обработки и очищен после; fallback в JSON; MDC после ошибки.
+
+E2E (Testcontainers, пропускаются без Docker-демона):
+
+- `payment-service .../api/ObservabilityIntegrationTest` — полный цикл:
+  HTTP `X-Correlation-Id` (возврат/генерация), AMQP-заголовок проносит cid до
+  уходящего PaymentCompleted, строки логов содержат cid, `/actuator/prometheus`
+  отдаёт `mq_consumer_messages_received_total`, `mq_consumer_processed_total
+  {outcome="success"}`, `mq_producer_messages_sent_total`.
+
+### Критерии завершения этапа 9
+
+- [x] correlationId во всех сервисах: HTTP-фильтр (возврат/генерация),
+  Kafka-заголовок `x-correlation-id`, AMQP-заголовок `correlationId`,
+  JSON-конверт, MDC + логback-паттерн `[cid:...]`, очистка в `finally`;
+- [x] Логирование жизненного цикла сообщения: получение (received +
+  INFO с attempt/eventId/cid), начало обработки, успех, ошибка, retry,
+  DLQ (reason), duplicate — во всех 5 сервисах;
+- [x] Метрики: sent (только после подтверждения), received, processed
+  (outcome), errors (type), retries, DLQ (events+size), processing time,
+  Kafka lag, queue depth + active consumers — общие классы в `common`,
+  теги service/destination/outcome/reason;
+- [x] Prometheus + Grafana в `docker compose --profile observability`;
+  targets для всех 5 сервисов, datasource + дашборд провишены файлами;
+- [x] `/actuator/prometheus` открыт во всех сервисах;
+- [x] Тесты: correlationId (Rabbit/Kafka/HTTP/логи/MDC-fallback/очистка),
+  рост метрик при success/error/retry/DLQ/lag (unit + E2E);
+- [x] Весь прежний набор тестов зелёный.
+
+---
+
+**Этап 9 завершён.** Дальше по дорожной карте: **этап 10 — финальная
+полировка** (опционально).

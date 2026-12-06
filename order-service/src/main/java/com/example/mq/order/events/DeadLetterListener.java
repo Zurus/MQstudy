@@ -1,6 +1,7 @@
 package com.example.mq.order.events;
 
 import com.example.mq.common.RabbitConstants;
+import com.example.mq.common.observation.CorrelationContext;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rabbitmq.client.Channel;
 import org.slf4j.Logger;
@@ -41,8 +42,18 @@ public class DeadLetterListener {
         this.objectMapper = objectMapper;
     }
 
-    @RabbitListener(queues = RabbitConstants.DLQ, ackMode = "MANUAL")
+    @RabbitListener(queues = RabbitConstants.DLQ, id = RabbitConstants.DLQ, ackMode = "MANUAL")
     public void onDeadLetter(Message message, Channel channel) throws IOException {
+        // Этап 9: correlationId в MDC — строка DLQ-лога получает [cid:...]
+        CorrelationContext.begin(CorrelationContext.fromRabbit(message));
+        try {
+            onDeadLetterInternal(message, channel);
+        } finally {
+            CorrelationContext.end();
+        }
+    }
+
+    private void onDeadLetterInternal(Message message, Channel channel) throws IOException {
         long deliveryTag = message.getMessageProperties().getDeliveryTag();
         Map<String, Object> headers = message.getMessageProperties().getHeaders();
 

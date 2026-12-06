@@ -6,6 +6,9 @@ import com.example.mq.common.dlq.DlqMetrics;
 import com.example.mq.common.dlq.DlqReplayer;
 import com.example.mq.common.dlq.KafkaConsumerPipeline;
 import com.example.mq.common.dlq.KafkaDlqConfig;
+import com.example.mq.common.metrics.ConsumerMetrics;
+import com.example.mq.common.metrics.KafkaLagSampler;
+import com.example.mq.common.metrics.ProducerMetrics;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.producer.ProducerConfig;
@@ -17,6 +20,7 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
+import org.springframework.scheduling.annotation.EnableScheduling;
 import org.springframework.kafka.annotation.EnableKafka;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
 import org.springframework.kafka.core.ConsumerFactory;
@@ -28,6 +32,9 @@ import org.springframework.kafka.listener.ContainerProperties;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
+
+import io.micrometer.core.instrument.MeterRegistry;
 
 /**
  * Kafka-настройки inventory-service (этап 8, saga) — создаются ТОЛЬКО при
@@ -54,6 +61,7 @@ import java.util.Map;
  */
 @Configuration
 @EnableKafka
+@EnableScheduling // Этап 9: KafkaLagSampler (mq.consumer.lag) — @Scheduled-метод
 @ConditionalOnProperty(prefix = "app.kafka", name = "enabled", havingValue = "true")
 // MqProperties регистрируется здесь, а не только в RabbitConfig: в Kafka-
 // режиме RabbitConfig выключен, а MqProperties нужен Kafka-listener'у
@@ -118,6 +126,30 @@ public class KafkaConfig {
 
     // ==================== Этап 8C: DLQ pipeline + replay ====================
 
+    /** Этап 9: метрики consumer'а (mq.consumer.*) — один экземпляр на сервис. */
+    @Bean
+    public ConsumerMetrics consumerMetrics(MeterRegistry registry) {
+        return new ConsumerMetrics(registry, "inventory-service");
+    }
+
+    /** Этап 9: метрики продюсера (mq.producer.messages.sent). */
+    @Bean
+    public ProducerMetrics producerMetrics(MeterRegistry registry) {
+        return new ProducerMetrics(registry, "inventory-service");
+    }
+
+    /**
+     * Этап 9: лаг группы inventory-group по payments.events (mq.consumer.lag).
+     * Reader-only клиент KafkaLagSampler.
+     */
+    @Bean
+    public KafkaLagSampler kafkaLagSampler(
+            @Value("${spring.kafka.bootstrap-servers}") String bootstrapServers,
+            ConsumerMetrics metrics) {
+        return new KafkaLagSampler(bootstrapServers, KafkaConstants.INVENTORY_CONSUMER_GROUP,
+                Set.of(KafkaConstants.PAYMENTS_EVENTS_TOPIC), metrics);
+    }
+
     /**
      * Общая линия обработки Kafka-сообщения (poison/DLQ/bounded retry);
      * DLT — {@code payments.events.dlt} (единственный consumer inventory-
@@ -127,8 +159,10 @@ public class KafkaConfig {
     public KafkaConsumerPipeline kafkaConsumerPipeline(KafkaTemplate<String, String> kafka,
                                                        MqProperties properties,
                                                        DlqMetrics metrics,
+                                                       ConsumerMetrics consumerMetrics,
                                                        ObjectMapper objectMapper) {
-        return new KafkaConsumerPipeline(kafka, properties, metrics,
+        // Этап 9: ConsumerMetrics — processing time + received/processed/errors
+        return new KafkaConsumerPipeline(kafka, properties, metrics, consumerMetrics,
                 KafkaConstants.PAYMENTS_EVENTS_DLT, objectMapper);
     }
 

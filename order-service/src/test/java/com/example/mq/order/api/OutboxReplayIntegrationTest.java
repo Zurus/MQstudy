@@ -136,7 +136,7 @@ class OutboxReplayIntegrationTest {
         registry.add("app.kafka.enabled", () -> "true");
         registry.add("spring.kafka.bootstrap-servers", KAFKA::getBootstrapServers);
         // быстрый relay + быстрый backoff: FAILED наступает за ~1s (тест не ждёт)
-        registry.add("app.outbox.poll-interval", () -> "150ms");
+        registry.add("app.outbox.poll-interval", () -> "150");
         registry.add("app.outbox.backoff-base", () -> "100ms");
         registry.add("app.outbox.max-retries", () -> "3");
     }

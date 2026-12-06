@@ -1,0 +1,13 @@
+# Этап 9: Grafana подхватывает дашборды из /var/lib/grafana/dashboards
+# (в compose смонтирован infra/observability/grafana/dashboards).
+apiVersion: 1
+
+providers:
+  - name: "MQ Study"
+    folder: "MQ Study"
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false

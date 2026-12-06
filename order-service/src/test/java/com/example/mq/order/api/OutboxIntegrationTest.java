@@ -62,7 +62,7 @@ import static org.awaitility.Awaitility.await;
  * <pre>
  *   REST -> OrderService.createOrder (@Transactional)
  *          -> INSERT orders + INSERT outbox (одна транзакция!)
- *   OutboxRelay ( scheduled, poll-interval=300ms в тесте)
+ *   OutboxRelay ( scheduled, poll-interval=300 мс в тесте)
  *          -> read PENDING -> publish in Kafka (acks=all) -> mark PROCESSED
  * </pre>
  *
@@ -146,7 +146,7 @@ class OutboxIntegrationTest {
         registry.add("app.kafka.enabled", () -> "true");
         registry.add("spring.kafka.bootstrap-servers", KAFKA::getBootstrapServers);
         // быстрый relay (тест не ждёт дефолтных 500ms + 1s backoff):
-        registry.add("app.outbox.poll-interval", () -> "300ms");
+        registry.add("app.outbox.poll-interval", () -> "300");
         registry.add("app.outbox.backoff-base", () -> "200ms");
         // kafka-down сценарий: много попыток, чтобы запись не успела
         // стать FAILED, пока брокер «лежит»

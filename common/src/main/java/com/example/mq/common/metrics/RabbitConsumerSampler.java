@@ -48,8 +48,8 @@ public class RabbitConsumerSampler {
     }
 
     /** Одна выборка: глубина очередей + активные consumer'ы. */
-    @Scheduled(fixedDelayString = "${app.mq.metrics.sampler-interval:15s}",
-            initialDelayString = "${app.mq.metrics.sampler-interval:15s}")
+    @Scheduled(fixedDelayString = "${app.mq.metrics.sampler-interval:15000}",
+            initialDelayString = "${app.mq.metrics.sampler-interval:15000}")
     public void sample() {
         int active = 0;
         for (String queue : queues) {

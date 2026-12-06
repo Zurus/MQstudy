@@ -72,6 +72,15 @@ public final class KafkaConstants {
      */
     public static final String EVENT_TYPE_HEADER = "x-event-type";
 
+    /**
+     * Этап 9: заголовок со сквозным id сценария (correlationId).
+     * Ставит каждый producer (вместе с конвертом, который тоже несёт
+     * correlationId); consumer читает заголовок первым, а поле конверта —
+     * как fallback для сообщений «до» этапа 9. По нему в логах (MDC)
+     * связываются все события одного сценария (см. README «Этап 9»).
+     */
+    public static final String CORRELATION_ID_HEADER = "x-correlation-id";
+
     // ---------- типы событий (значения заголовка x-event-type) ----------
 
     public static final String EVENT_ORDER_CREATED = "OrderCreated";

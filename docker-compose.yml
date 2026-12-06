@@ -87,27 +87,53 @@ services:
       timeout: 10s
       retries: 12
 
-  # --- Этап 8: Observability --------------------------------------------
-  # prometheus:
-  #   image: prom/prometheus:v2.53.0
-  #   container_name: mq-study-prometheus
-  #   profiles: [observability]
-  #   ports:
-  #     - "9090:9090"
-  #   volumes:
-  #     - ./infra/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-  #
-  # grafana:
-  #   image: grafana/grafana:11.1.0
-  #   container_name: mq-study-grafana
-  #   profiles: [observability]
-  #   ports:
-  #     - "3000:3000"
-  #   volumes:
-  #     - ./infra/observability/grafana/provisioning:/etc/grafana/provisioning:ro
-  #     - ./infra/observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+  # --- Этап 9: Observability (Prometheus + Grafana) ----------------------
+  # Запуск (вместе с брокерами/БД): docker compose --profile observability up -d
+  #   Prometheus: http://localhost:9090 (цели — сервисы на хосте, host.docker.internal)
+  #   Grafana:    http://localhost:3000 (admin/admin), дашборд «MQ Study — Observability»
+  # Конфиги: infra/observability/prometheus.yml, infra/observability/grafana/*
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    container_name: mq-study-prometheus
+    profiles: [observability]
+    ports:
+      - "9090:9090"
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=7d"
+    volumes:
+      - ./infra/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    # сервисы крутятся на хосте — хосту нужен имя изнутри контейнера
+    # (Windows Docker Desktop: host.docker.internal есть из коробки;
+    #  Linux: host-gateway даёт то же имя)
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      kafka:
+        condition: service_started
+
+  grafana:
+    image: grafana/grafana:11.1.0
+    container_name: mq-study-grafana
+    profiles: [observability]
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./infra/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - prometheus
 
 volumes:
   pgdata:
   rabbitmq_data:
   kafka_data:
+  prometheus_data:
+  grafana_data:

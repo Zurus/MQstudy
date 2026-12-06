@@ -10,7 +10,8 @@ import java.time.Duration;
  * <pre>
  * app:
  *   outbox:
- *     poll-interval: 500ms  # как часто relay опрашивает таблицу
+ *     poll-interval: 500  # как часто relay опрашивает таблицу (миллисекунды;
+ *     # @Scheduled не понимает "500ms" — только миллисекунды или ISO-8601)
  *     batch-size: 10        # сколько записей relay обрабатывает за итерацию
  *     max-retries: 5        # попыток публикации, после которых запись FAILED
  *     backoff-base: 1s      # задержка = base * 2^attempt -> 1s, 2s, 4s, ...

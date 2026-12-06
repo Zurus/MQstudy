@@ -3,6 +3,7 @@ package com.example.mq.payment.events;
 import com.example.mq.common.MqProperties;
 import com.example.mq.common.RabbitConstants;
 import com.example.mq.common.metrics.ConsumerMetrics;
+import com.example.mq.common.metrics.ProducerMetrics;
 import com.example.mq.common.metrics.RabbitConsumerSampler;
 import com.example.mq.common.publishing.ConfirmingPublisher;
 import com.example.mq.common.rabbit.RabbitTopology;
@@ -64,8 +65,17 @@ public class RabbitConfig {
     @Bean
     public ConfirmingPublisher confirmingPublisher(ConnectionFactory connectionFactory,
                                                    MqProperties properties,
-                                                   ObjectMapper objectMapper) {
-        return new ConfirmingPublisher(connectionFactory, properties, objectMapper);
+                                                   ObjectMapper objectMapper,
+                                                   ProducerMetrics producerMetrics) {
+        // Этап 9: заголовок correlationId + метрика mq.producer.messages.sent
+        return new ConfirmingPublisher(connectionFactory, properties, objectMapper,
+                producerMetrics);
+    }
+
+    /** Этап 9: метрики продюсера (mq.producer.messages.sent) для Rabbit-режима. */
+    @Bean
+    public ProducerMetrics producerMetrics(MeterRegistry registry) {
+        return new ProducerMetrics(registry, "payment-service");
     }
 
     // ==================== Этап 8E: метрики backpressure (RabbitMQ) ====================
@@ -87,7 +97,8 @@ public class RabbitConfig {
     public RabbitConsumerSampler rabbitConsumerSampler(ConnectionFactory connectionFactory,
                                                        org.springframework.amqp.rabbit.listener.RabbitListenerEndpointRegistry registry,
                                                        ConsumerMetrics metrics) {
+        // Этап 9: + DLQ — размер dead-letter очереди тоже метрика
         return new RabbitConsumerSampler(connectionFactory, registry,
-                List.of(RabbitConstants.ORDER_CREATED_QUEUE), metrics);
+                List.of(RabbitConstants.ORDER_CREATED_QUEUE, RabbitConstants.DLQ), metrics);
     }
 }

@@ -8,6 +8,7 @@ import com.example.mq.common.errors.EventPublishException;
 import com.example.mq.common.errors.NonRetryableException;
 import com.example.mq.common.errors.TransientException;
 import com.example.mq.common.metrics.ConsumerMetrics;
+import com.example.mq.common.observation.CorrelationContext;
 import com.example.mq.common.publishing.ConfirmingPublisher;
 import com.example.mq.payment.domain.Payment;
 import com.example.mq.payment.service.PaymentService;
@@ -54,6 +55,10 @@ import java.time.Duration;
  *
  * <p>Сообщение принимается сырым ({@link Message}): разбор JSON делаем сами,
  * чтобы «битое» сообщение ловилось здесь и уходило в DLQ с понятным логом.
+ *
+ * <p>Этап 9: correlationId из AMQP-заголовка (fallback — поле JSON) попадает
+ * в MDC на время обработки (логи несут [cid:...]); метрики received/
+ * processed (success/duplicate/retried/error) через ConsumerMetrics.
  */
 @Component
 @ConditionalOnProperty(prefix = "app.rabbitmq", name = "enabled", havingValue = "true", matchIfMissing = true)
@@ -99,8 +104,22 @@ public class OrderCreatedListener {
                 properties, null);
     }
 
-    @RabbitListener(queues = RabbitConstants.ORDER_CREATED_QUEUE, ackMode = "MANUAL")
+    @RabbitListener(queues = RabbitConstants.ORDER_CREATED_QUEUE, id = RabbitConstants.ORDER_CREATED_QUEUE, ackMode = "MANUAL")
     public void onOrderCreated(Message message, Channel channel) throws IOException {
+        // Этап 9: correlationId в MDC на всё время обработки (finally —
+        // обязательно: поток listener'а переиспользуется)
+        CorrelationContext.begin(CorrelationContext.fromRabbit(message));
+        if (consumerMetrics != null) {
+            consumerMetrics.recordReceived();
+        }
+        try {
+            onOrderCreatedInternal(message, channel);
+        } finally {
+            CorrelationContext.end();
+        }
+    }
+
+    private void onOrderCreatedInternal(Message message, Channel channel) throws IOException {
         long startNanos = System.nanoTime();
         long deliveryTag = message.getMessageProperties().getDeliveryTag();
         int attempt = retryCount(message);
@@ -129,11 +148,24 @@ public class OrderCreatedListener {
                 paymentEvents.publishPaymentCompleted(PaymentCompletedEvent.forPayment(
                         completed.getId(), completed.getOrderId(), completed.getAmount(),
                         event.correlationId()));
+                log.info("Processed OrderCreated (basicAck): eventId={}, orderId={}, correlationId={}",
+                        event.eventId(), event.orderId(), event.correlationId());
+            } else {
+                // Этап 9: идемпотентный дубликат (marker processed_events) —
+                // business-эффект уже применён, повторно платёж не создаём
+                log.info("DUPLICATE OrderCreated (idempotently skipped, basicAck): eventId={}, "
+                        + "orderId={}, correlationId={}",
+                        event.eventId(), event.orderId(), event.correlationId());
             }
-            log.info("Processed OrderCreated (basicAck): eventId={}, orderId={}, correlationId={}",
-                    event.eventId(), event.orderId(), event.correlationId());
             channel.basicAck(deliveryTag, false);
-            finish("OrderCreated", startNanos, "success", null);
+            if (completed != null) {
+                finish("OrderCreated", startNanos, "success", null);
+            } else if (consumerMetrics != null) {
+                // дубликат — не ошибка и не «свежая» обработка: свой исход
+                consumerMetrics.recordProcessing("OrderCreated", "success",
+                        Duration.ofNanos(System.nanoTime() - startNanos));
+                consumerMetrics.recordProcessed("duplicate");
+            }
         } catch (TransientException | DataAccessException | EventPublishException e) {
             onTransientError(channel, deliveryTag, message, event, attempt, e, startNanos);
         } catch (NonRetryableException e) {
@@ -163,6 +195,8 @@ public class OrderCreatedListener {
         }
         consumerMetrics.recordProcessing(name, result,
                 Duration.ofNanos(System.nanoTime() - startNanos));
+        // Этап 9: исход обработки (success/error) — отдельный счётчик
+        consumerMetrics.recordProcessed(result);
         if (errorType != null) {
             consumerMetrics.recordError(errorType);
         }
@@ -190,7 +224,12 @@ public class OrderCreatedListener {
             channel.basicAck(deliveryTag, false);
             // сообщение «переложено с задержкой» — для текущего обработчика
             // это нормальный исход (retry), а не ошибка
-            finish("OrderCreated", startNanos, "success", null);
+            if (consumerMetrics != null) {
+                // processing time — как успех (без DLQ); исход — отдельный
+                consumerMetrics.recordProcessing("OrderCreated", "success",
+                        Duration.ofNanos(System.nanoTime() - startNanos));
+                consumerMetrics.recordProcessed("retried");
+            }
         } else {
             log.error("Retries exhausted ({} retries, last error: {}): sending OrderCreated to DLQ. "
                             + "eventId={}, orderId={}, correlationId={}",

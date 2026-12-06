@@ -39,7 +39,8 @@ management:
       exposure:
         # Этап 8F: metrics — recovery-метрики (mq.recovery.*, mq.outbox.*)
         # + lag/dlq (этапы 8C/8E)
-        include: health,info,metrics
+        # Этап 9: prometheus — scraping endpoint /actuator/prometheus
+        include: health,info,metrics,prometheus
 
 logging:
   level:
@@ -57,7 +58,7 @@ app:
   # публикует из outbox в Kafka (at-least-once; дубли гасит идемпотентность
   # consumer'а, этап 6). См. README «Этап 7».
   outbox:
-    poll-interval: 500ms  # как часто relay опрашивает таблицу outbox
+    poll-interval: 500  # как часто relay опрашивает таблицу outbox (мс)
     batch-size: 10        # сколько записей relay берёт за итерацию
     max-retries: 5        # попыток публикации до FAILED (запись остаётся в таблице)
     backoff-base: 1s      # задержка = base * 2^attempt -> 1s, 2s, 4s, ...

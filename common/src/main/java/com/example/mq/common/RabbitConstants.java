@@ -115,6 +115,13 @@ public final class RabbitConstants {
     public static final String RETRY_COUNT_HEADER = "x-retry-count";
 
     /**
+     * Этап 9: AMQP-заголовок со сквозным id сценария (correlationId).
+     * Ставит ConfirmingPublisher для событий, у которых есть correlationId;
+     * consumer читает заголовок первым, поле JSON — как fallback.
+     */
+    public static final String CORRELATION_ID_HEADER = "correlationId";
+
+    /**
      * Заголовок Jackson2JsonMessageConverter с полным именем класса события
      * (используется для распознания типа в «полиглотных» очередях,
      * например notifications.order-events получает два разных события).

@@ -7,12 +7,16 @@ import com.example.mq.common.RabbitConstants;
 import com.example.mq.common.errors.EventPublishException;
 import com.example.mq.common.errors.NonRetryableException;
 import com.example.mq.common.errors.TransientException;
+import com.example.mq.common.metrics.ConsumerMetrics;
+import com.example.mq.common.observation.CorrelationContext;
 import com.example.mq.common.publishing.ConfirmingPublisher;
 import com.example.mq.payment.domain.Payment;
 import com.example.mq.payment.service.PaymentService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.rabbitmq.client.Channel;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -275,5 +279,79 @@ class OrderCreatedListenerTest {
         verify(paymentService, never()).processOrderCreated(any());
         verify(paymentEvents, never()).publishPaymentCompleted(any());
         verify(confirmingPublisher, never()).publish(anyString(), anyString(), any(Message.class), anyString());
+    }
+
+    // ==================== Этап 9: correlationId (MDC) ====================
+
+    @AfterEach
+    void cleanMdc() {
+        CorrelationContext.end();
+    }
+
+    private OrderCreatedListener listenerWithMetrics() {
+        return new OrderCreatedListener(
+                paymentService, confirmingPublisher, paymentEvents, objectMapper,
+                new MqProperties(),
+                new ConsumerMetrics(new SimpleMeterRegistry(), "payment-service"));
+    }
+
+    @Test
+    void onOrderCreated_amqpCorrelationHeader_mdcSetDuringProcessing_clearedAfter()
+            throws Exception {
+        OrderCreatedEvent event = event();
+        Payment completed = completedPayment(event.orderId());
+
+        Message message = message(event, 0);
+        message.getMessageProperties()
+                .setHeader(RabbitConstants.CORRELATION_ID_HEADER, "cid-rabbit");
+
+        java.util.concurrent.atomic.AtomicReference<String> during =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        // перехватываем MDC «изнутри» обработки: сервис видит тот же тред
+        org.mockito.Mockito.doAnswer(inv -> {
+            during.set(CorrelationContext.current());
+            return completed;
+        }).when(paymentService).processOrderCreated(event);
+
+        listenerWithMetrics().onOrderCreated(message, channel);
+
+        assertThat(during.get()).as("MDC держит cid из AMQP-заголовка")
+                .isEqualTo("cid-rabbit");
+        assertThat(CorrelationContext.current())
+                .as("MDC очищен после обработки (поток переиспользуется)")
+                .isNull();
+    }
+
+    @Test
+    void onOrderCreated_noHeader_fallbackToEventCorrelationIdInJson() throws Exception {
+        OrderCreatedEvent event = event(); // correlationId = "corr-1" в JSON
+
+        java.util.concurrent.atomic.AtomicReference<String> during =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        org.mockito.Mockito.doAnswer(inv -> {
+            during.set(CorrelationContext.current());
+            return null;
+        }).when(paymentService).processOrderCreated(event);
+
+        listenerWithMetrics().onOrderCreated(message(event, 0), channel);
+
+        assertThat(during.get()).as("fallback — поле JSON (корневой конверт)")
+                .isEqualTo("corr-1");
+    }
+
+    @Test
+    void onOrderCreated_errorPath_mdcStillCleared() throws Exception {
+        OrderCreatedEvent event = event();
+        when(paymentService.processOrderCreated(event))
+                .thenThrow(new NonRetryableException("bad payload"));
+
+        Message message = message(event, 0);
+        message.getMessageProperties()
+                .setHeader(RabbitConstants.CORRELATION_ID_HEADER, "cid-err");
+
+        listenerWithMetrics().onOrderCreated(message, channel);
+
+        verify(channel).basicNack(DELIVERY_TAG, false, false);
+        assertThat(CorrelationContext.current()).as("MDC очищен и после DLQ").isNull();
     }
 }

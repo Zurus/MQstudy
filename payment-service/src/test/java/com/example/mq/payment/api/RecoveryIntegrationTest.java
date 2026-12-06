@@ -134,7 +134,7 @@ class RecoveryIntegrationTest {
                         "--app.mq.retry.backoff-base=100ms",
                         "--app.mq.retry.max-retries=2",
                         // выборка lag: тесты видят рост/падение lag
-                        "--app.mq.metrics.sampler-interval=500ms",
+                        "--app.mq.metrics.sampler-interval=500",
                         "--logging.level.root=WARN");
         baseUrl = "http://localhost:"
                 + app.getEnvironment().getProperty("local.server.port", Integer.class);

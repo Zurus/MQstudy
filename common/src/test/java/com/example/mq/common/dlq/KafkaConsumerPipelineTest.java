@@ -7,6 +7,8 @@ import com.example.mq.common.MqProperties;
 import com.example.mq.common.errors.EventPublishException;
 import com.example.mq.common.errors.NonRetryableException;
 import com.example.mq.common.errors.TransientException;
+import com.example.mq.common.metrics.ConsumerMetrics;
+import com.example.mq.common.observation.CorrelationContext;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -17,6 +19,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.slf4j.MDC;
 import org.springframework.dao.CannotAcquireLockException;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.support.Acknowledgment;
@@ -25,6 +28,7 @@ import org.springframework.kafka.support.SendResult;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
@@ -648,5 +652,87 @@ class KafkaConsumerPipelineTest {
 
         verify(ack).acknowledge();
         assertThat(reason(captureDlt()).startsWith(DlqReasons.BUSINESS_RULE_VIOLATION)).isTrue();
+    }
+
+    // ==================== Этап 9: correlationId + метрики ====================
+
+    private KafkaConsumerPipeline pipelineWithConsumerMetrics() {
+        return new KafkaConsumerPipeline(kafka, properties, metrics,
+                new ConsumerMetrics(registry, "test-service"), dlt, objectMapper);
+    }
+
+    @Test
+    void correlation_kafkaHeader_mdcSetDuringHandler_clearedAfter() {
+        // заголовок x-correlation-id — первичный источник: MDC его держит
+        // на всё время бизнес-обработки (логи несут [cid:...]), после — очищен
+        // (потоки listener'а переиспользуются)
+        ConsumerRecord<String, String> r = record("OrderCreated",
+                "{\"eventId\":\"e1\",\"orderId\":\"o1\"}");
+        r.headers().add(KafkaConstants.CORRELATION_ID_HEADER,
+                "cid-42".getBytes(StandardCharsets.UTF_8));
+        AtomicReference<String> during = new AtomicReference<>();
+
+        pipelineWithConsumerMetrics().process(r, ack, "OrderCreated",
+                json -> objectMapper.readValue(json, Sample.class),
+                null, null,
+                e -> during.set(MDC.get(CorrelationContext.MDC_KEY)));
+
+        assertThat(during.get()).isEqualTo("cid-42");
+        assertThat(MDC.get(CorrelationContext.MDC_KEY)).isNull();
+        // метрики: received +1, processed{outcome=success} +1
+        assertThat(meterCount("mq.consumer.messages.received", java.util.Map.of())).isEqualTo(1);
+        assertThat(meterCount("mq.consumer.processed",
+                java.util.Map.of("outcome", "success"))).isEqualTo(1);
+    }
+
+    @Test
+    void correlation_noHeader_fallbackToEnvelopeJsonField() {
+        // старого/внешнего продюсера нет заголовка — fallback на поле
+        // correlationId корневого конверта
+        String value = "{\"eventId\":\"e1\",\"eventType\":\"OrderCreated\","
+                + "\"eventVersion\":1,\"occurredAt\":\"2025-01-01T00:00:00Z\","
+                + "\"correlationId\":\"cid-json\",\"payload\":{\"orderId\":\"o1\"}}";
+        ConsumerRecord<String, String> r = record("OrderCreated", value);
+        AtomicReference<String> during = new AtomicReference<>();
+
+        pipeline.process(r, ack, "OrderCreated",
+                json -> objectMapper.readValue(json, Sample.class),
+                null, null,
+                e -> during.set(MDC.get(CorrelationContext.MDC_KEY)));
+
+        assertThat(during.get()).isEqualTo("cid-json");
+        assertThat(MDC.get(CorrelationContext.MDC_KEY)).isNull();
+    }
+
+    @Test
+    void correlation_errorPath_mdcStillCleared() {
+        // даже если обработка упала в DLT, MDC обязан быть очищен в finally
+        ConsumerRecord<String, String> r = record("OrderCreated",
+                "{\"eventId\":\"e1\",\"orderId\":\"o1\"}");
+        r.headers().add(KafkaConstants.CORRELATION_ID_HEADER,
+                "cid-err".getBytes(StandardCharsets.UTF_8));
+
+        pipelineWithConsumerMetrics().process(r, ack, "OrderCreated",
+                json -> objectMapper.readValue(json, Sample.class),
+                null, null,
+                e -> { throw new NonRetryableException("boom"); });
+
+        assertThat(MDC.get(CorrelationContext.MDC_KEY)).isNull();
+        assertThat(metrics.dlqEvents(dlt)).isEqualTo(1);
+        // исход обработки — error (отдельный счётчик processed{outcome=error})
+        assertThat(meterCount("mq.consumer.processed",
+                java.util.Map.of("outcome", "error"))).isEqualTo(1);
+    }
+
+    /** Сумма счётчиков с точным именем и тегами (локальный реестр: все
+     *  счётчики mq.consumer.* — от ConsumerMetrics с тегом service). */
+    private double meterCount(String name, java.util.Map<String, String> tags) {
+        return registry.getMeters().stream()
+                .filter(m -> m.getId().getName().equals(name))
+                .filter(m -> tags.entrySet().stream()
+                        .allMatch(e -> e.getValue().equals(m.getId().getTag(e.getKey()))))
+                .filter(m -> m instanceof io.micrometer.core.instrument.Counter)
+                .mapToDouble(m -> ((io.micrometer.core.instrument.Counter) m).count())
+                .sum();
     }
 }

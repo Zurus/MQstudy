@@ -22,7 +22,8 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info,metrics
+        # Этап 9: prometheus — scraping endpoint /actuator/prometheus
+        include: health,info,metrics,prometheus
 
 logging:
   level:

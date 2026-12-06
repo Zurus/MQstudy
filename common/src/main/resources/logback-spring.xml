@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    Этап 9: единый logback-паттерн для ВСЕХ сервисов (common на classpath
+    каждого приложения; свой logback-spring.xml в сервисе переопределил бы
+    этот, но в проекте таких нет).
+
+    [cid:%X{correlationId:-}] — корреляционный id сценария из SLF4J MDC:
+      - для HTTP-запросов ставит CorrelationIdFilter (X-Correlation-Id);
+      - для Kafka-сообщений — KafkaConsumerPipeline (x-correlation-id /
+        поле конверта), для RabbitMQ-сообщений — listener'ы (заголовок /
+        поле JSON).
+    «:-» — дефолтное пустое значение, когда cid в треде отсутствует
+    (стартап-логи, фоновые задачи relay/sampler'ов).
+-->
+<configuration>
+    <!-- Spring Boot-дефолты: регистрирует конвертеры %clr и т.п. (без этого
+         include %clr в паттерне падает: no conversion class registered) -->
+    <include resource="org/springframework/boot/logging/logback/defaults.xml"/>
+
+    <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+            <pattern>%clr(%d{yyyy-MM-dd HH:mm:ss.SSS}){faint} %clr(%-5level) %clr([%thread]){magenta} %clr(%logger{30}){cyan} %clr([cid:%X{correlationId:-}]){yellow} - %msg%n</pattern>
+        </encoder>
+    </appender>
+
+    <root level="INFO">
+        <appender-ref ref="CONSOLE"/>
+    </root>
+</configuration>

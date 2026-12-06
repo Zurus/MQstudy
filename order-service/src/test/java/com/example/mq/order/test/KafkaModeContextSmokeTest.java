@@ -24,7 +24,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * OutboxProperties регистрируются в {@code KafkaConfig}.
  *
  * <p>Брокер/БД не нужны: KafkaTemplate/EntityManagerFactory создаются без
- * соединения, relay опросов не делает (poll-interval = 1h в тесте).
+ * соединения, relay опросов не делает (poll-interval = 3600000 мс в тесте).
  */
 @SpringBootTest(properties = {
         "app.rabbitmq.enabled=false",
@@ -37,7 +37,7 @@ import static org.assertj.core.api.Assertions.assertThat;
         "spring.datasource.username=x",
         "spring.datasource.password=x",
         // relay: чтобы не стучался в несуществующую БД во время теста
-        "app.outbox.poll-interval=1h",
+        "app.outbox.poll-interval=3600000",
         "spring.rabbitmq.host=localhost",
         "spring.rabbitmq.port=59998",
         "logging.level.root=WARN",

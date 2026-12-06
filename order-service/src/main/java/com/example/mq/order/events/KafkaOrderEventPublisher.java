@@ -8,6 +8,7 @@ import com.example.mq.common.OrderCreatedEvent;
 import com.example.mq.common.OrderFailedEvent;
 import com.example.mq.common.OrderPaidEvent;
 import com.example.mq.common.errors.EventPublishException;
+import com.example.mq.common.metrics.ProducerMetrics;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.kafka.support.SendResult;
@@ -42,6 +43,11 @@ import java.util.concurrent.ExecutionException;
  * несовместимую (DLQ, UNSUPPORTED_EVENT_VERSION). Новый тип события —
  * {@link OrderConfirmedEvent} (OrderConfirmed, v1).
  *
+ * <p>Расширен в этапе 9 (наблюдаемость): заголовок {@code x-correlation-id}
+ * (сквозной id сценария, дублирует поле конверта — consumer читает
+ * заголовок первым) и метрика mq.producer.messages.sent (растёт только
+ * после подтверждения брокера).
+ *
  * <p>Гарантия: блокирующий {@code .get()} — возврат = подтверждение
  * брокера (acks=all, delivery.timeout.ms=10s, retries=5 внутри него);
  * без подтверждения — {@link EventPublishException}, relay повторит
@@ -56,12 +62,16 @@ public class KafkaOrderEventPublisher implements com.example.mq.order.outbox.Ord
     private final KafkaTemplate<String, String> kafka;
     private final ObjectMapper objectMapper;
     private final EventEnvelopeCodec codec;
+    /** Этап 9: метрика «отправлено и подтверждено» (mq.producer.messages.sent). */
+    private final ProducerMetrics producerMetrics;
 
     public KafkaOrderEventPublisher(KafkaTemplate<String, String> kafka,
-                                    ObjectMapper objectMapper) {
+                                    ObjectMapper objectMapper,
+                                    ProducerMetrics producerMetrics) {
         this.kafka = kafka;
         this.objectMapper = objectMapper;
         this.codec = new EventEnvelopeCodec(objectMapper);
+        this.producerMetrics = producerMetrics;
     }
 
     @Override
@@ -119,7 +129,15 @@ public class KafkaOrderEventPublisher implements com.example.mq.order.outbox.Ord
                             KafkaConstants.ORDERS_EVENTS_TOPIC, orderId.toString(), payload);
             record.headers().add(KafkaConstants.EVENT_TYPE_HEADER,
                     type.getBytes(StandardCharsets.UTF_8));
+            // Этап 9: сквозной id сценария в заголовке (fallback — поле конверта)
+            if (event instanceof EventEnvelopeCodec.HasEventMeta meta
+                    && meta.correlationId() != null && !meta.correlationId().isBlank()) {
+                record.headers().add(KafkaConstants.CORRELATION_ID_HEADER,
+                        meta.correlationId().getBytes(StandardCharsets.UTF_8));
+            }
             SendResult<String, String> result = kafka.send(record).get();
+            // Этап 9: «отправлено» растёт ТОЛЬКО после подтверждения брокера
+            producerMetrics.recordSent(KafkaConstants.ORDERS_EVENTS_TOPIC);
             log.info("{} published to {} for orderId={} (broker ack, offset={})",
                     type, KafkaConstants.ORDERS_EVENTS_TOPIC, orderId,
                     result.getRecordMetadata().offset());

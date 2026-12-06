@@ -83,8 +83,8 @@ public class KafkaLagSampler {
      * Публична — её же вызывает {@code @Scheduled} и E2E-тесты (чтобы не
      * ждать интервала выборки).
      */
-    @Scheduled(fixedDelayString = "${app.mq.metrics.sampler-interval:15s}",
-            initialDelayString = "${app.mq.metrics.sampler-interval:15s}")
+    @Scheduled(fixedDelayString = "${app.mq.metrics.sampler-interval:15000}",
+            initialDelayString = "${app.mq.metrics.sampler-interval:15000}")
     public void sample() {
         try {
             Map<String, Object> props = new HashMap<>();

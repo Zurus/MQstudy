@@ -6,6 +6,7 @@ import com.example.mq.common.InventoryReservedEvent;
 import com.example.mq.common.KafkaConstants;
 import com.example.mq.common.MqProperties;
 import com.example.mq.common.errors.EventPublishException;
+import com.example.mq.common.metrics.ProducerMetrics;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
@@ -35,6 +36,10 @@ import java.util.concurrent.TimeUnit;
  * <p>Потребитель — order-service (consumer group
  * {@code orders-inventory-group}): InventoryReserved -> CONFIRMED,
  * InventoryFailed -> компенсация.
+ *
+ * <p>Этап 9 (наблюдаемость): заголовок {@code x-correlation-id} (сквозной id
+ * сценария) и метрика mq.producer.messages.sent (растёт только после
+ * подтверждения брокера).
  */
 @Component
 @ConditionalOnProperty(prefix = "app.kafka", name = "enabled", havingValue = "true")
@@ -47,14 +52,18 @@ public class KafkaInventoryEventPublisher implements InventoryEventPublisher {
     private final MqProperties properties;
     /** Этап 8D: тело сообщения — конверт (eventId/eventType/eventVersion/…/payload). */
     private final EventEnvelopeCodec codec;
+    /** Этап 9: метрика «отправлено и подтверждено» (mq.producer.messages.sent). */
+    private final ProducerMetrics producerMetrics;
 
     public KafkaInventoryEventPublisher(KafkaTemplate<String, String> kafka,
                                         ObjectMapper objectMapper,
-                                        MqProperties properties) {
+                                        MqProperties properties,
+                                        ProducerMetrics producerMetrics) {
         this.kafka = kafka;
         this.objectMapper = objectMapper;
         this.properties = properties;
         this.codec = new EventEnvelopeCodec(objectMapper);
+        this.producerMetrics = producerMetrics;
     }
 
     @Override
@@ -87,8 +96,16 @@ public class KafkaInventoryEventPublisher implements InventoryEventPublisher {
                             KafkaConstants.INVENTORY_EVENTS_TOPIC, key, json);
             record.headers().add(KafkaConstants.EVENT_TYPE_HEADER,
                     type.getBytes(StandardCharsets.UTF_8));
+            // Этап 9: сквозной id сценария в заголовке (fallback — поле конверта)
+            if (event instanceof EventEnvelopeCodec.HasEventMeta meta
+                    && meta.correlationId() != null && !meta.correlationId().isBlank()) {
+                record.headers().add(KafkaConstants.CORRELATION_ID_HEADER,
+                        meta.correlationId().getBytes(StandardCharsets.UTF_8));
+            }
             kafka.send(record).get(properties.getConfirmTimeout().toMillis(),
                     TimeUnit.MILLISECONDS);
+            // Этап 9: «отправлено» растёт ТОЛЬКО после подтверждения брокера
+            producerMetrics.recordSent(KafkaConstants.INVENTORY_EVENTS_TOPIC);
         } catch (Exception e) {
             // аналог «нет publisher confirm»: событие НЕ доставлено —
             // транзакция резерва откатится, listener повторит доставку

@@ -4,9 +4,11 @@ import com.example.mq.common.KafkaConstants;
 import com.example.mq.common.OrderConfirmedEvent;
 import com.example.mq.common.OrderCreatedEvent;
 import com.example.mq.common.errors.EventPublishException;
+import com.example.mq.common.metrics.ProducerMetrics;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.clients.producer.RecordMetadata;
 import org.apache.kafka.common.TopicPartition;
@@ -47,6 +49,10 @@ import static org.mockito.Mockito.when;
  *       с backoff, guarantee из этапа 5 сохраняется).</li>
  * </ul>
  *
+ * <p>Этап 9: заголовок {@code x-correlation-id} = correlationId события;
+ * метрика mq.producer.messages.sent растёт ТОЛЬКО после подтверждения
+ * брокера (неподтверждённая публикация не считается «отправленной»).
+ *
  * <p>Контрактная пара consumer-ов — EventEnvelopeCodecTest (common):
  * читает текущую и предыдущие версии, отклоняет несовместимые.
  */
@@ -60,11 +66,15 @@ class KafkaOrderEventPublisherTest {
     private KafkaTemplate<String, String> kafka;
 
     private final ObjectMapper mapper = new ObjectMapper().registerModule(new JavaTimeModule());
+    /** Этап 9: метрики продюсера на простом реестре (без Spring). */
+    private final SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+    private final ProducerMetrics producerMetrics =
+            new ProducerMetrics(meterRegistry, "order-service");
     private KafkaOrderEventPublisher publisher;
 
     @BeforeEach
     void setUp() {
-        publisher = new KafkaOrderEventPublisher(kafka, mapper);
+        publisher = new KafkaOrderEventPublisher(kafka, mapper, producerMetrics);
     }
 
     @SuppressWarnings("unchecked")
@@ -95,10 +105,14 @@ class KafkaOrderEventPublisherTest {
         verify(kafka).send(cap.capture());
         ProducerRecord<String, String> rec = cap.getValue();
 
-        // адресация: топик, key = orderId, заголовок x-event-type
+        // адресация: топик, key = orderId, заголовки x-event-type + x-correlation-id
         assertThat(rec.topic()).isEqualTo(KafkaConstants.ORDERS_EVENTS_TOPIC);
         assertThat(rec.key()).isEqualTo(ORDER_ID.toString());
         assertThat(header(rec, KafkaConstants.EVENT_TYPE_HEADER)).isEqualTo("OrderCreated");
+        // Этап 9: сквозной id сценария в заголовке (consumer читает его до JSON)
+        assertThat(header(rec, KafkaConstants.CORRELATION_ID_HEADER)).isEqualTo("corr-42");
+        // Этап 9: подтверждённая публикация — метрика «отправлено» выросла
+        assertThat(producerMetrics.totalSent()).isEqualTo(1);
 
         // тело — ТОЛЬКО конверт из 6 полей, данные — внутри payload
         JsonNode env = mapper.readTree(rec.value());
@@ -150,5 +164,7 @@ class KafkaOrderEventPublisherTest {
         assertThatThrownBy(() -> publisher.send(event))
                 .isInstanceOf(EventPublishException.class)
                 .hasMessageContaining("not acknowledged by broker");
+        // Этап 9: неподтверждённая публикация — НЕ «отправлено»: метрика не растёт
+        assertThat(producerMetrics.totalSent()).isZero();
     }
 }

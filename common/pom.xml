@@ -95,6 +95,26 @@
             <groupId>io.micrometer</groupId>
             <artifactId>micrometer-core</artifactId>
         </dependency>
+        <!--
+            Этап 9: Prometheus-реестр (micrometer-registry-prometheus) —
+            на classpath всех сервисов (common — зависимость каждого):
+            actuator отдаёт /actuator/prometheus в формате exposition,
+            который скрапит Prometheus (профиль observability в docker-compose).
+        -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-registry-prometheus</artifactId>
+        </dependency>
+        <!--
+            Этап 9: servlet API для CorrelationIdFilter (jakarta.servlet.Filter).
+            provided: в рантайме Tomcat из spring-boot-starter-web сервиса
+            предоставляет реализации; common нужен только интерфейс для компиляции.
+        -->
+        <dependency>
+            <groupId>jakarta.servlet</groupId>
+            <artifactId>jakarta.servlet-api</artifactId>
+            <scope>provided</scope>
+        </dependency>
 
         <dependency>
             <groupId>org.springframework.boot</groupId>

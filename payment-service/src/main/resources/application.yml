@@ -55,7 +55,8 @@ management:
     web:
       exposure:
         # Этап 8E: metrics — processing time, lag, queue depth, error/retry rate
-        include: health,info,metrics
+        # Этап 9: prometheus — scraping endpoint /actuator/prometheus
+        include: health,info,metrics,prometheus
   endpoint:
     health:
       show-details: always
@@ -89,7 +90,7 @@ app:
         max-partition-fetch-bytes: 1048576
     # Этап 8E: период выборки lag (Kafka) и глубины очереди (Rabbit)
     metrics:
-      sampler-interval: 15s
+      sampler-interval: 15000  # мс (этап 8E: период выборки lag/queue depth)
     # Этап 5: выбор транспорта событий — включается ровно один.
     # Дефолт — RabbitMQ (этапы 3-4); Kafka включается профилем "kafka" ниже.
     rabbitmq:

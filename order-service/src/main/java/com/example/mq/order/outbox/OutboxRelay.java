@@ -79,7 +79,7 @@ public class OutboxRelay {
         this.metrics = metrics;
     }
 
-    @Scheduled(fixedDelayString = "${app.outbox.poll-interval:500ms}")
+    @Scheduled(fixedDelayString = "${app.outbox.poll-interval:500}")
     public void poll() {
         if (paused.get()) {
             return;

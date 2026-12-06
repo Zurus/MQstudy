@@ -32,6 +32,13 @@ import java.util.concurrent.atomic.LongAdder;
  *       обработки по типам (причины DLQ, unexpected и т.п.);</li>
  *   <li>{@code mq.consumer.retries} (counter, тег service) — повторные
  *       попытки обработки (in-memory retry / перепубликация в retry-очередь);</li>
+ *   <li>этап 9: {@code mq.consumer.messages.received} (counter, тег service)
+ *       — получено сообщений (вход в обработку: pipeline для Kafka,
+ *       listener'ы для RabbitMQ);</li>
+ *   <li>этап 9: {@code mq.consumer.processed} (counter, теги service,
+ *       outcome) — исходы обработки: success / duplicate / error (повтор
+ *       eventId, которого идемпотентно проигнорировал сервис, — duplicate);
+ *       вместе с received показывает «получено X, реально обработано Y»;</li>
  *   <li>{@code mq.consumer.error.rate} / {@code mq.consumer.retry.rate}
  *       (gauge, тег service) — частота (в мин^-1) по скользящему окну 60с:
  *       counters — «сколько всего», rate — «что происходит СЕЙЧАС»
@@ -81,6 +88,23 @@ public class ConsumerMetrics {
     }
 
     // ============================ ЗАПИСЬ (линия обработки) ============================
+
+    /** Этап 9: получено сообщение (вход в обработку, до parse/handler). */
+    public void recordReceived() {
+        registry.counter("mq.consumer.messages.received", Tags.of("service", service)).increment();
+    }
+
+    /**
+     * Этап 9: исход обработки одного сообщения.
+     *
+     * @param outcome success / duplicate / error (регистр — как в Grafana-
+     *                dashboard; свободная строка: Prometheus-теги
+     *                чувствительны к регистру)
+     */
+    public void recordProcessed(String outcome) {
+        registry.counter("mq.consumer.processed",
+                Tags.of("service", service, "outcome", outcome)).increment();
+    }
 
     /** Время обработки одного сообщения (от получения до ack/DLT). */
     public void recordProcessing(String eventType, String result, Duration time) {

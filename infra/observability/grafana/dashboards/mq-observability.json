@@ -1,0 +1,200 @@
+{
+  "uid": "mq-observability",
+  "title": "MQ Study — Observability (этап 9)",
+  "tags": ["mq-study", "kafka", "rabbitmq"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "text",
+      "title": "",
+      "gridPos": { "h": 3, "w": 24, "x": 0, "y": 0 },
+      "options": {
+        "mode": "markdown",
+        "content": "**Наблюдаемость мессенджерного стека (этап 9).**\nСервисы: order(8080) / payment(8081) / inventory(8082) / notification(8083) / audit(8084). Скрапится `/actuator/prometheus` каждые 10s.\n\n**Как читать:** `received` vs `sent` по сценарию — доставка end-to-end; `processed{outcome}` — success/duplicate/error/retried; `errors`+`DLQ size` — деградация; `lag` — «consumer за сколько позади»; `queue depth` — backpressure (RabbitMQ-режим).\n\n**correlationId:** `X-Correlation-Id` в HTTP-запросе (или из ответа) → ищите `correlationId=...` в логах любого сервиса; в логах каждый контекст помечен `[cid:...]` (logback MDC)."
+      }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Получено сообщений / сек (mq.consumer.messages.received)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 3 },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (service) (rate(mq_consumer_messages_received_total[1m]))",
+          "legendFormat": "{{service}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Отправлено (подтверждено брокером) / сек (mq.producer.messages.sent)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 3 },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (service, destination) (rate(mq_producer_messages_sent_total[1m]))",
+          "legendFormat": "{{service}} → {{destination}}"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Исход обработки / сек (mq.consumer.processed)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 11 },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (service, outcome) (rate(mq_consumer_processed_total[1m]))",
+          "legendFormat": "{{service}}: {{outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Ошибки / мин (mq.consumer.errors)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 11 },
+      "fieldConfig": { "defaults": { "unit": "short", "color": { "mode": "fixed", "fixedColor": "red" } }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (service, type) (rate(mq_consumer_errors_total[1m]) * 60)",
+          "legendFormat": "{{service}}: {{type}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Retry-попытки / мин (mq.consumer.retries)",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 19 },
+      "fieldConfig": { "defaults": { "unit": "short", "color": { "mode": "fixed", "fixedColor": "orange" } }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (service) (rate(mq_consumer_retries_total[1m]) * 60)",
+          "legendFormat": "{{service}}"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Среднее время обработки, сек (mq.consumer.process.time)",
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 19 },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (service) (rate(mq_consumer_process_time_seconds_sum[1m])) / sum by (service) (rate(mq_consumer_process_time_seconds_count[1m]))",
+          "legendFormat": "{{service}}"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Consumer lag, мс (mq.consumer.lag — Kafka)",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 19 },
+      "fieldConfig": { "defaults": { "unit": "ms" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "mq_consumer_lag",
+          "legendFormat": "{{service}}: {{topic}}"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Размер DLQ / DLT (mq.dlq.size — Kafka; queue depth orders.dlq — Rabbit)",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 27 },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "mq_dlq_size",
+          "legendFormat": "Kafka: {{topic}}"
+        },
+        {
+          "refId": "B",
+          "expr": "mq_queue_depth{queue=\"orders.dlq\"}",
+          "legendFormat": "Rabbit: orders.dlq"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Глубина очередей RabbitMQ (mq.queue.depth) — backpressure",
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 27 },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "mq_queue_depth",
+          "legendFormat": "{{queue}}"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Активные consumer'ы (mq.consumer.active)",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 27 },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "mq_consumer_active",
+          "legendFormat": "{{service}}"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "События в DLQ за 5 мин (mq.dlq.events) — причины",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 35 },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (topic, reason) (increase(mq_dlq_events_total[5m]))",
+          "legendFormat": "{{topic}}: {{reason}}"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Outbox order-service: pending / failed (mq.outbox.* — Kafka-режим)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 35 },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "mq_outbox_pending",
+          "legendFormat": "pending"
+        },
+        {
+          "refId": "B",
+          "expr": "mq_outbox_failed",
+          "legendFormat": "failed"
+        }
+      ]
+    }
+  ]
+}

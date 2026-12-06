@@ -3,6 +3,8 @@ package com.example.mq.audit.events;
 import com.example.mq.audit.domain.AuditEntry;
 import com.example.mq.audit.persistence.AuditEntryRepository;
 import com.example.mq.common.RabbitConstants;
+import com.example.mq.common.metrics.ConsumerMetrics;
+import com.example.mq.common.observation.CorrelationContext;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
@@ -12,6 +14,7 @@ import org.springframework.amqp.rabbit.annotation.RabbitListener;
 import org.springframework.stereotype.Component;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
 import java.util.UUID;
@@ -31,6 +34,10 @@ import java.util.UUID;
  *
  * <p>Надёжность упрощена (auto-ack, ошибки логируются): сбой аудита не
  * должен мешать остальным consumer'ам.
+ *
+ * <p>Этап 9: correlationId из AMQP-заголовка (fallback — поле JSON) попадает
+ * в MDC на время обработки (логи несут [cid:...]); метрики received/
+ * processed через ConsumerMetrics (может быть null — упрощённые тесты).
  */
 @Component
 public class AuditListener {
@@ -39,23 +46,55 @@ public class AuditListener {
 
     private final ObjectMapper objectMapper;
     private final AuditEntryRepository audit;
+    /** Этап 9: метрики consumer'а (mq.consumer.*); null — без метрик (тесты). */
+    private final ConsumerMetrics consumerMetrics;
 
     public AuditListener(ObjectMapper objectMapper, AuditEntryRepository audit) {
+        this(objectMapper, audit, null);
+    }
+
+    /** Этап 9: конструктор с ConsumerMetrics (инжектится из RabbitConfig). */
+    public AuditListener(ObjectMapper objectMapper, AuditEntryRepository audit,
+                         ConsumerMetrics consumerMetrics) {
         this.objectMapper = objectMapper;
         this.audit = audit;
+        this.consumerMetrics = consumerMetrics;
     }
 
     /**
      * Auto-ack: сообщение ack'ется при доставке; ошибки логируются и не
      * бросаются — доставка другим consumer'ам не затрагивается.
      */
-    @RabbitListener(queues = RabbitConstants.AUDIT_QUEUE)
+    @RabbitListener(queues = RabbitConstants.AUDIT_QUEUE, id = RabbitConstants.AUDIT_QUEUE)
     public void onMessage(Message rawMessage) {
+        // Этап 9: correlationId в MDC на всё время обработки (finally —
+        // обязательно: поток listener'а переиспользуется)
+        CorrelationContext.begin(CorrelationContext.fromRabbit(rawMessage));
+        if (consumerMetrics != null) {
+            consumerMetrics.recordReceived();
+        }
+        long startNanos = System.nanoTime();
+        boolean success = true;
         try {
             handle(rawMessage);
+            if (consumerMetrics != null) {
+                consumerMetrics.recordProcessed("success");
+            }
         } catch (Exception e) {
+            success = false;
             log.error("Audit processing FAILED: {} — acked anyway (simplified reliability)",
                     e.getMessage());
+            if (consumerMetrics != null) {
+                consumerMetrics.recordProcessed("error");
+                consumerMetrics.recordError("unexpected");
+            }
+        } finally {
+            if (consumerMetrics != null) {
+                consumerMetrics.recordProcessing("Audit",
+                        success ? "success" : "error",
+                        Duration.ofNanos(System.nanoTime() - startNanos));
+            }
+            CorrelationContext.end();
         }
     }
 

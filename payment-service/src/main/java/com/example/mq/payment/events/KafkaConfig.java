@@ -8,6 +8,7 @@ import com.example.mq.common.dlq.KafkaConsumerPipeline;
 import com.example.mq.common.dlq.KafkaDlqConfig;
 import com.example.mq.common.metrics.ConsumerMetrics;
 import com.example.mq.common.metrics.KafkaLagSampler;
+import com.example.mq.common.metrics.ProducerMetrics;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
@@ -145,6 +146,12 @@ public class KafkaConfig {
     @Bean
     public ConsumerMetrics consumerMetrics(MeterRegistry registry) {
         return new ConsumerMetrics(registry, "payment-service");
+    }
+
+    /** Этап 9: метрики продюсера (mq.producer.messages.sent). */
+    @Bean
+    public ProducerMetrics producerMetrics(MeterRegistry registry) {
+        return new ProducerMetrics(registry, "payment-service");
     }
 
     /**

@@ -9,6 +9,7 @@ import com.example.mq.common.errors.EventPublishException;
 import com.example.mq.common.errors.NonRetryableException;
 import com.example.mq.common.errors.TransientException;
 import com.example.mq.common.metrics.ConsumerMetrics;
+import com.example.mq.common.observation.CorrelationContext;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.producer.ProducerRecord;
@@ -65,6 +66,13 @@ import java.util.function.Consumer;
  * исходные заголовки события (кроме x-dl-*) + x-dl-source-topic +
  * x-dl-reason. Только после подтверждения DLT broker'ом — ack оригинала
  * (иначе redelivery: ни одно сообщение не теряется и не «зависает»).
+ *
+ * <p>Этап 9 (наблюдаемость): каждая запись, вошедшая в обработку «своего»
+ * события, получает correlationId в MDC (заголовок x-correlation-id,
+ * fallback — поле конверта) — все логи записи (получение, начало обработки,
+ * успех, ошибка, retry, DLQ, дубликат в сервисном handler'е) несут
+ * {@code [cid:...]}. Метрика mq.consumer.messages.received растёт на каждой
+ * «своей» записи; skip (чужой тип полиглотного топика) не считается.
  *
  * <p>Защита партиции от head-of-line блокировки: если САМА DLT недоступна,
  * не-ack означает бесконечную redelivery одной записи — партиция встала бы
@@ -144,11 +152,29 @@ public class KafkaConsumerPipeline {
     /**
      * Полная обработка одного «своего» события (типы уже dispatch'нуты
      * listener'ом): parse -> schema -> business -> (bounded) retry -> ack/DLT.
+     *
+     * <p>Этап 9: на входе — correlationId в MDC + метрика «получено»;
+     * после обработки (успех/ошибка/DLT) — MDC убран (finally).
      */
     public <E> void process(ConsumerRecord<String, String> record, Acknowledgment ack,
                             String name, Parser<E> parser,
                             Validator<E> schema, Validator<E> business,
                             Consumer<E> handler) {
+        CorrelationContext.begin(CorrelationContext.fromKafka(record.headers(), record.value()));
+        if (consumerMetrics != null) {
+            consumerMetrics.recordReceived();
+        }
+        try {
+            doProcess(record, ack, name, parser, schema, business, handler);
+        } finally {
+            CorrelationContext.end();
+        }
+    }
+
+    private <E> void doProcess(ConsumerRecord<String, String> record, Acknowledgment ack,
+                               String name, Parser<E> parser,
+                               Validator<E> schema, Validator<E> business,
+                               Consumer<E> handler) {
         long startNanos = System.nanoTime();
         E event;
         try {
@@ -196,6 +222,24 @@ public class KafkaConsumerPipeline {
                                      Class<E> eventClass,
                                      Validator<E> schema, Validator<E> business,
                                      Consumer<E> handler) {
+        // Этап 9: MDC + «получено» — до decode (cid из заголовка/тела)
+        CorrelationContext.begin(CorrelationContext.fromKafka(record.headers(), record.value()));
+        if (consumerMetrics != null) {
+            consumerMetrics.recordReceived();
+        }
+        try {
+            doProcessVersioned(record, ack, expectedType, eventClass, schema, business, handler);
+        } finally {
+            CorrelationContext.end();
+        }
+    }
+
+    private <E> void doProcessVersioned(ConsumerRecord<String, String> record,
+                                        Acknowledgment ack,
+                                        String expectedType,
+                                        Class<E> eventClass,
+                                        Validator<E> schema, Validator<E> business,
+                                        Consumer<E> handler) {
         long startNanos = System.nanoTime();
         // 1) декодирование конверта (не JSON / payload не объект -> INVALID_JSON)
         EventEnvelope env;
@@ -288,15 +332,22 @@ public class KafkaConsumerPipeline {
             return;
         }
 
-        log.info("Received {} from Kafka (key={}, offset={})",
-                name, record.key(), record.offset());
+        log.info("Received {} from Kafka (topic={}, partition={}, offset={}, key={})",
+                name, record.topic(), record.partition(), record.offset(), record.key());
 
         int maxRetries = properties.getRetry().getMaxRetries();
         for (int attempt = 0; ; attempt++) {
+            // Этап 9: начало бизнес-обработки (MDC уже держит correlationId)
+            log.info("Processing {} (business processing started): key={}, offset={}, attempt={}",
+                    name, record.key(), record.offset(), attempt + 1);
             try {
                 handler.accept(event);
                 metrics.recordProcessed(record.topic(), DlqMetrics.Outcome.SUCCESS);
                 ack.acknowledge();
+                long durationMs = Duration.ofNanos(System.nanoTime() - startNanos).toMillis();
+                // Этап 9: успешная обработка (тайминг включает bounded retry-задержки)
+                log.info("Processed {} successfully (ack, offset committed): key={}, offset={}, duration={}ms",
+                        name, record.key(), record.offset(), durationMs);
                 finish(name, startNanos, "success", null);
                 return;
             } catch (TransientException | DataAccessException | EventPublishException e) {
@@ -348,6 +399,9 @@ public class KafkaConsumerPipeline {
         }
         consumerMetrics.recordProcessing(name, result,
                 Duration.ofNanos(System.nanoTime() - startNanos));
+        // Этап 9: исход обработки (success/error) — отдельный счётчик,
+        // вызывается ровно один раз на сообщение (успех или любой исход DLQ)
+        consumerMetrics.recordProcessed(result);
         if (errorType != null) {
             consumerMetrics.recordError(errorType);
         }
@@ -369,14 +423,22 @@ public class KafkaConsumerPipeline {
      */
     public void unknownEventType(ConsumerRecord<String, String> record, Acknowledgment ack,
                                  String type) {
-        log.error("UNKNOWN event type '{}' in {} (key={}, offset={}): not in known "
-                        + "vocabulary. Sending to DLT {} (value preview: {})",
-                type, record.topic(), record.key(), record.offset(), dltTopic,
-                preview(record.value()));
-        if (consumerMetrics != null) {
-            consumerMetrics.recordError(DlqReasons.UNKNOWN_EVENT_TYPE);
+        // Этап 9: cid в MDC — в ERROR-логе и в заголовках DLT запись
+        // остаётся прослеживаемой
+        CorrelationContext.begin(CorrelationContext.fromKafka(record.headers(), record.value()));
+        try {
+            log.error("UNKNOWN event type '{}' in {} (key={}, offset={}): not in known "
+                            + "vocabulary. Sending to DLT {} (value preview: {})",
+                    type, record.topic(), record.key(), record.offset(), dltTopic,
+                    preview(record.value()));
+            if (consumerMetrics != null) {
+                consumerMetrics.recordError(DlqReasons.UNKNOWN_EVENT_TYPE);
+                consumerMetrics.recordProcessed("error");
+            }
+            toDlt(record, ack, DlqReasons.UNKNOWN_EVENT_TYPE, "unknown event type: " + type);
+        } finally {
+            CorrelationContext.end();
         }
-        toDlt(record, ack, DlqReasons.UNKNOWN_EVENT_TYPE, "unknown event type: " + type);
     }
 
     // ============================ DLT ============================

@@ -1,7 +1,10 @@
 package com.example.mq.common.publishing;
 
+import com.example.mq.common.EventEnvelopeCodec;
 import com.example.mq.common.MqProperties;
+import com.example.mq.common.RabbitConstants;
 import com.example.mq.common.errors.EventPublishException;
+import com.example.mq.common.metrics.ProducerMetrics;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rabbitmq.client.AMQP;
@@ -50,6 +53,11 @@ import java.util.concurrent.atomic.AtomicLong;
  * (лог + явный сбой операции; «тихой» потери события нет).
  * Полное решение «сохранить событие в БД вместе с заказом» — outbox (этап 5).
  *
+ * <p>Этап 9: публикация события, у которого есть correlationId
+ * (EventEnvelopeCodec.HasEventMeta), получает AMQP-заголовок
+ * {@code correlationId} (RabbitConstants.CORRELATION_ID_HEADER) — consumer
+ * видит сквозной id сценария даже до разбора JSON (логи/MDC).
+ *
  * <p>На каждую публикацию открывается своё соединение и канал — для учебного
  * проекта это прозрачнее пулинга и позволяет тестам работать с простыми моками.
  */
@@ -60,13 +68,24 @@ public class ConfirmingPublisher {
     private final ConnectionFactory connectionFactory;
     private final MqProperties properties;
     private final ObjectMapper objectMapper;
+    /** Этап 9: метрика «отправлено и подтверждено» (mq.producer.messages.sent); может быть null (тесты). */
+    private final ProducerMetrics producerMetrics;
 
     public ConfirmingPublisher(ConnectionFactory connectionFactory,
                                MqProperties properties,
                                ObjectMapper objectMapper) {
+        this(connectionFactory, properties, objectMapper, null);
+    }
+
+    /** Этап 9: конструктор с метриками продюсера (бэны RabbitConfig). */
+    public ConfirmingPublisher(ConnectionFactory connectionFactory,
+                               MqProperties properties,
+                               ObjectMapper objectMapper,
+                               ProducerMetrics producerMetrics) {
         this.connectionFactory = connectionFactory;
         this.properties = properties;
         this.objectMapper = objectMapper;
+        this.producerMetrics = producerMetrics;
     }
 
     /** Публикация домена-события как JSON (persistent — переживёт рестарт брокера). */
@@ -80,6 +99,12 @@ public class ConfirmingPublisher {
         MessageProperties messageProperties = new MessageProperties();
         messageProperties.setContentType("application/json");
         messageProperties.setDeliveryMode(MessageDeliveryMode.PERSISTENT);
+        // Этап 9: сквозной id сценария в AMQP-заголовке (fallback — поле JSON)
+        String correlationId = event instanceof EventEnvelopeCodec.HasEventMeta meta
+                ? meta.correlationId() : null;
+        if (correlationId != null && !correlationId.isBlank()) {
+            messageProperties.setHeader(RabbitConstants.CORRELATION_ID_HEADER, correlationId);
+        }
         publish(exchange, routingKey, new Message(body, messageProperties), description);
     }
 
@@ -128,6 +153,10 @@ public class ConfirmingPublisher {
 
             log.info("Брокер ПОДТВЕРДИЛ публикацию (seq={}): {} -> {} [{}]",
                     seq, exchange, routingKey, description);
+            // Этап 9: «отправлено» растёт ТОЛЬКО после подтверждения брокера
+            if (producerMetrics != null) {
+                producerMetrics.recordSent(exchange);
+            }
         } catch (EventPublishException e) {
             throw e;
         } catch (TimeoutException e) {
