@@ -1,3 +1,6 @@
+server:
+  port: 8082
+
 spring:
   application:
     name: inventory-service
@@ -28,9 +31,6 @@ spring:
     # Этап 8 (saga): используется только в Kafka-режиме (профиль "kafka")
     bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
 
-server:
-  port: 8082
-
 app:
   mq:
     # Публикатор с publisher confirms (этап 3): таймаут ожидания подтверждения
@@ -47,6 +47,20 @@ app:
   kafka:
     enabled: false
 
+management:
+  endpoints:
+    web:
+      exposure:
+        # Этап 9: prometheus — scraping endpoint /actuator/prometheus
+        include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      show-details: always
+
+logging:
+  level:
+    com.example.mq: INFO
+
 ---
 # Kafka-режим (этап 8, saga):
 #   docker compose --profile kafka up -d
@@ -62,14 +76,3 @@ app:
     enabled: false
   kafka:
     enabled: true
-
-management:
-  endpoints:
-    web:
-      exposure:
-        # Этап 9: prometheus — scraping endpoint /actuator/prometheus
-        include: health,info,metrics,prometheus
-
-logging:
-  level:
-    com.example.mq.inventory: INFO

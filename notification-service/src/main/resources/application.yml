@@ -1,3 +1,6 @@
+server:
+  port: 8083
+
 spring:
   application:
     name: notification-service
@@ -15,16 +18,16 @@ spring:
       - org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration
       - org.springframework.boot.autoconfigure.orm.jpa.HibernateJpaAutoConfiguration
 
-server:
-  port: 8083
-
 management:
   endpoints:
     web:
       exposure:
         # Этап 9: prometheus — scraping endpoint /actuator/prometheus
         include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      show-details: always
 
 logging:
   level:
-    com.example.mq.notification: INFO
+    com.example.mq: INFO

@@ -1,3 +1,6 @@
+server:
+  port: 8084
+
 spring:
   application:
     name: audit-service
@@ -25,16 +28,16 @@ spring:
     password: ${RABBITMQ_PASSWORD:app}
     # Этап 4: consumer упрощён (auto-ack)
 
-server:
-  port: 8084
-
 management:
   endpoints:
     web:
       exposure:
         # Этап 9: prometheus — scraping endpoint /actuator/prometheus
         include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      show-details: always
 
 logging:
   level:
-    com.example.mq.audit: INFO
+    com.example.mq: INFO

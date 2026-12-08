@@ -62,15 +62,17 @@ public class DlqMetrics {
     private final Map<String, io.micrometer.core.instrument.Counter> droppedByTopic =
             new ConcurrentHashMap<>();
 
-    private final io.micrometer.core.instrument.Counter replayMessages;
     private final io.micrometer.core.instrument.Counter replayOperations;
+
+    /** Суммарное число реплицированных записей (reader не ходит по теги). */
+    private final java.util.concurrent.atomic.LongAdder replayMessagesTotal =
+            new java.util.concurrent.atomic.LongAdder();
 
     /** dlq.size: supplier на каждый DLT-топик (реализация DlqReplayer). */
     private final Map<String, Supplier<Long>> sizeSuppliers = new ConcurrentHashMap<>();
 
     public DlqMetrics(MeterRegistry registry) {
         this.registry = registry;
-        this.replayMessages = registry.counter("mq.replay.messages");
         this.replayOperations = registry.counter("mq.replay.operations");
     }
 
@@ -92,6 +94,7 @@ public class DlqMetrics {
     /** Запись реплицирована из DLT обратно в исходный топик. */
     public void recordReplayMessage(String dltTopic) {
         registry.counter("mq.replay.messages", Tags.of("topic", dltTopic)).increment();
+        replayMessagesTotal.increment();
     }
 
     /** Вызвана операция replay. */
@@ -155,7 +158,7 @@ public class DlqMetrics {
     }
 
     public long replayMessages() {
-        return (long) replayMessages.count();
+        return replayMessagesTotal.sum();
     }
 
     public long replayOperations() {

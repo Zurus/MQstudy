@@ -18,7 +18,8 @@ partitions/keys/consumer groups, идемпотентность, saga, набл�
 | **7** | **Transactional outbox (Kafka-режим: событие пишется в outbox в той же транзакции, что и заказ; relay публикует из outbox в Kafka, retry + backoff + FAILED)** | ✅ |
 | **8** | **Saga с компенсациями (choreography на Kafka: order + payment + inventory, заказ CONFIRMED / компенсация до CANCELLED) + 8B — конкурентная обработка и идемпотентность + 8C — poison messages, DLQ и безопасный replay + 8D — контракт и версионирование событий + 8E — backpressure, конкурентность и нагрузочное тестирование + 8F — recovery, replay и восстановление после сбоев (Kafka/PostgreSQL/процессы)** | ✅ |
 | **9** | **Наблюдаемость: Micrometer-метрики (sent/received/processed/errors/retries/DLQ/processing time/lag/queue depth), correlationId (HTTP→RabbitMQ→Kafka→логи), Prometheus + Grafana (профиль `observability`)** | ✅ |
-| **10** | **Финальный учебный инцидент: большой поток → замедление payment-service → рост Kafka lag → падение инстанса + rebalance → повторные доставки → poison message → DLT → восстановление. Деньги не теряются, дублей платежей нет, поток не блокируется; post-mortem и runbook** | ✅ **текущий** |
+| **10** | **Финальный учебный инцидент: большой поток → замедление payment-service → рост Kafka lag → падение инстанса + rebalance → повторные доставки → poison message → DLT → восстановление. Деньги не теряются, дублей платежей нет, поток не блокируется; post-mortem и runbook** | ✅ |
+| **11** | **Финализация: аудит и доработка кода/тестов/документации, Docker Compose, финальная проверка (полная сборка, полный список тестов, архитектура, концепты)** | ✅ **завершён** |
 
 Каждый этап — git-тег `stage-N`, независимо запускаемый, с зелёными тестами.
 
@@ -426,63 +427,95 @@ confirms, retry/DLQ, persistent-сообщения — закрыты этим �
 mq-study/
 ├── pom.xml                  # parent (Spring Boot 3.3, Testcontainers BOM)
 ├── docker-compose.yml       # профили: postgres, rabbitmq, kafka (apache/kafka KRaft), observability
+├── scripts/                 # операторские сценарии (этапы 8E/10)
+│   ├── load-test.sh         #   нагрузочный сценарий (backpressure, 8E)
+│   └── incident.sh          #   финальный учебный инцидент (10)
+├── docs/                    # post-mortem и схемы
+│   ├── POSTMORTEM-template.md    # шаблон post-mortem (10)
+│   ├── POSTMORTEM-stage10.md     # заполненный пример (10)
+│   ├── RUNBOOK-8F.md             # runbook восстановления (8F)
+│   └── stage9-flow.mmd           # mermaid-схема потока (9)
 ├── infra/
 │   ├── postgres/init.sql    # создаёт paymentdb/inventorydb/auditdb (orderdb — через POSTGRES_DB)
-│   └── kafka/kafka-view.sh  # «простой UI» Kafka: topics/partitions/offsets/groups/tail/send
+│   ├── kafka/kafka-view.sh  # «простой UI» Kafka: topics/partitions/offsets/groups/tail/send
+│   └── observability/       # Этап 9: prometheus.yml (scrape /actuator/prometheus всех сервисов)
+│                            #   + grafana/ (provisioning datasource + dashboard mq-observability)
 ├── common/                  # общие контракты и инфраструктура сообщений:
 │   └── src/.../common/
 │       ├── (root)           #   события (OrderCreated/PaymentCompleted/OrderPaid/OrderCancelled/
-│       │                    #   InventoryReserved/InventoryFailed), RabbitConstants,
-│       │                    #   KafkaConstants (топики/группы/DLT-заголовки),
-│       │                    #   MqProperties (retry, confirms), DTO ручных платежей
+│       │                    #   InventoryReserved/InventoryFailed/OrderConfirmed/OrderFailed/
+│       │                    #   PaymentRefunded), EventContracts (заголовки/версии) и
+│       │                    #   EventEnvelope + Codec (версионирование событий, этап 8D),
+│       │                    #   RabbitConstants, KafkaConstants (топики/группы/DLT-заголовки),
+│       │                    #   MqProperties (retry, confirms, DLT, consumer, metrics),
+│       │                    #   DTO ручных платежей
 │       ├── errors/          #   иерархия ошибок: TransientException,
 │       │                    #   NonRetryableException (+ PoisonMessageException),
 │       │                    #   EventPublishException
 │       ├── publishing/      #   ConfirmingPublisher (publisher confirms, сырой AMQP)
-│       └── rabbit/          #   RabbitTopology — общие объявления топологии (этап 4)
+│       ├── rabbit/          #   RabbitTopology — общие объявления топологии (этап 4)
+│       ├── dlq/             #   Этапы 8C/8F: KafkaConsumerPipeline (bounded retry + DLT,
+│       │                    #   общий для всех Kafka-консумеров), DlqReasons, EventValidation,
+│       │                    #   DlqReplayer (list/replay/size), DlqReplayController
+│       │                    #   (GET/POST /internal/dlq/**), DlqMetrics
+│       ├── metrics/         #   Этапы 8E/9/10: ConsumerMetrics, ProducerMetrics, KafkaLagSampler,
+│       │                    #   RabbitConsumerSampler, RecoveryMetrics, SagaMetrics
+│       ├── observation/     #   Этап 9: CorrelationIdFilter (HTTP), CorrelationContext (MDC)
+│       └── recovery/        #   Этап 8F: RecoveryStatusProvider + RecoveryController
+│                            #   (GET /internal/recovery — сводка по всем компонентам)
 ├── order-service/           # :8080 — заказы
 │   └── src/.../order/
 │       ├── api/             # controller, DTO, ProblemDetail, GlobalExceptionHandler,
 │       │                    #   ConsumerFaultSimulatorController (этап 6: сбой до/после маркера),
-│       │                    #   OutboxFaultSimulatorController (этап 7: сбой вокруг outbox/relay)
-│       ├── domain/          # Order, OrderStatus, ProcessedPaymentEvent (маркер eventId, этап 6)
+│       │                    #   OutboxFaultSimulatorController (этап 7: сбой вокруг outbox/relay),
+│       │                    #   IncidentSimulatorController (этап 10: POST /internal/incident/poison)
+│       ├── domain/          # Order, OrderStatus, ProcessedPaymentEvent (маркер eventId, этап 6),
+│       │                    #   ProcessedSagaEvent (маркер + reason, этапы 8/10)
 │       ├── persistence/     # JPA repository (+ ProcessedPaymentEventRepository, этап 6;
-│       │                    #   + OutboxEntryRepository, этап 7)
-│       ├── simulator/       # ConsumerFaultSimulator (этап 6) + OutboxFaultSimulator (этап 7:
-│       │                    #   one-shot «краш» вокруг outbox: after-order-save / after-publish)
+│       │                    #   + OutboxEntryRepository, этап 7; + ProcessedSagaEventRepository, этап 8)
+│       ├── simulator/       # ConsumerFaultSimulator (этап 6) + OutboxFaultSimulator (этап 7: one-shot «краш»
+│       │                    #   вокруг outbox: after-order-save / after-publish)
 │       ├── events/          # Rabbit: RabbitConfig, RabbitOrderEventPublisher, PaymentCompletedListener,
 │       │                    #   DeadLetterListener (manual ack + retry/DLQ);
-│       │                    #   Kafka (этап 5): KafkaConfig (KafkaAdmin + NewTopic-бёны;
-│       │                    #   с этапа 7 — MqProperties/OutboxProperties, max.block.ms),
-│       │                    #   KafkaOrderEventPublisher (с этапа 7 — OrderEventSender, ходит
-│       │                    #   в брокер только из relay), KafkaPaymentCompletedListener,
-│       │                    #   KafkaDeadLetterListener (manual offsets + DLT)
+│       │                    #   Kafka (этап 5): KafkaConfig (KafkaAdmin + NewTopic-бёны; с этапа 7 —
+│       │                    #   MqProperties/OutboxProperties, max.block.ms), KafkaOrderEventPublisher
+│       │                    #   (с этапа 7 — OrderEventSender, ходит в брокер только из relay),
+│       │                    #   KafkaPaymentsEventsListener / KafkaInventoryEventsListener
+│       │                    #   (через KafkaConsumerPipeline), KafkaDeadLetterListener
 │       ├── outbox/          # Этап 7: transactional outbox — OutboxEntry (таблица outbox),
 │       │                    #   OutboxEventType/OutboxStatus, OrderEventSender (порт к брокеру),
-│       │                    #   OutboxOrderEventPublisher (реализация OrderEventPublisher:
-│       │                    #   пишет событие в outbox, а не в Kafka), OutboxRelay
-│       │                    #   (scheduled poll → publish с ack → PROCESSED / retry+backoff / FAILED),
-│       │                    #   OutboxProperties (app.outbox.*)
-│       └── service/         # OrderService (createOrder + handlePaymentCompleted + cancel;
-│                            #   этап 6: маркер eventId в одной транзакции с markPaid;
-│                            #   этап 7: событие пишется в outbox в той же транзакции, что и заказ)
+│       │                    #   OutboxOrderEventPublisher (реализация OrderEventPublisher: пишет
+│       │                    #   событие в outbox, а не в Kafka), OutboxRelay (scheduled poll → publish
+│       │                    #   с ack → PROCESSED / retry+backoff / FAILED), OutboxReplayer (replay
+│       │                    #   FAILED, этап 8F), OutboxProperties (app.outbox.*), OutboxMetrics
+│       ├── recovery/        # SagaRecoveryStatus (этап 10: статус компенсаций в /internal/recovery)
+│       └── service/         # OrderService (createOrder + handlePaymentCompleted + cancel + saga:
+│                            #   handleInventoryFailed → компенсация через PaymentRefunded/OrderCancelled,
+│                            #   идемпотентно; этап 10: причина компенсации + SagaMetrics)
 ├── payment-service/         # :8081 — платежи
 │   └── src/.../payment/
 │       ├── api/             # controller ручных платежей, simulator-хуки, ProblemDetail,
 │       │                    #   ConsumerFaultSimulatorController (этап 6)
 │       ├── domain/          # Payment, ProcessedOrderEvent (маркер eventId, этап 6)
 │       ├── persistence/     # JPA repository (+ ProcessedOrderEventRepository, этап 6)
-│       ├── events/          # Rabbit: RabbitConfig, OrderCreatedListener, PaymentEventPublisher;
-│       │                    #   Kafka (этап 5): KafkaConfig, KafkaOrderCreatedListener,
-│       │                    #   KafkaPaymentEventPublisher, KafkaDeadLetterListener
-│       ├── service/         # PaymentService (processOrderCreated + ручные платежи;
-│       │                    #   этап 6: маркер eventId в одной транзакции с платёжной операцией)
-│       └── simulator/       # симуляция сбоев шлюза (fail-all / decline-all) +
+│       ├── events/          # Rabbit: RabbitConfig, OrderCreatedListener, PaymentEventPublisher,
+│       │                    #   DeadLetterListener;
+│       │                    #   Kafka (этап 5): KafkaConfig, KafkaOrdersEventsListener
+│       │                    #   (через KafkaConsumerPipeline), KafkaPaymentEventPublisher,
+│       │                    #   KafkaDeadLetterListener
+│       ├── service/         # PaymentService (processOrderCreated + ручные платежи + refund;
+│       │                    #   этап 6: маркер eventId в одной транзакции с платёжной операцией;
+│       │                    #   этап 8: refund по PaymentRefunded — saga-компенсация)
+│       └── simulator/       # симуляция сбоев шлюза (fail-all / decline-all / slowdown, этап 10) +
 │                            #   ConsumerFaultSimulator (этап 6)
-├── inventory-service/       # :8082 — резерв товаров (RabbitMQ topic, этап 4)
+├── inventory-service/       # :8082 — резерв товаров (RabbitMQ topic, этап 4; Kafka saga, этап 8)
 ├── notification-service/    # :8083 — уведомления (RabbitMQ topic, полиглотовая очередь, этап 4)
 └── audit-service/           # :8084 — аудит (RabbitMQ fanout, этап 4)
 ```
+
+Каталоги `*/src/main/resources/db/migration/<модуль>/` — Flyway-миграции
+(схема — только из миграций, `ddl-auto: validate`); у order-service с этапа 8
+таблицы saga-маркеров и outbox, у payment-service — маркеры eventId.
 
 ## Запуск
 
@@ -633,28 +666,37 @@ consumer groups, manual offsets и DLT.
 Если Docker-демон недоступен, интеграционные тесты **пропускаются** (disabled),
 unit-тесты исполняются — сборка не падает.
 
-### Список тестов (актуальный, этап 5)
+### Список тестов (финальный, этап 11)
 
-Всего: **97 тестов** (74 unit + 23 интеграционных на Testcontainers).
+Всего: **356 тестов** — **279 unit** (без Docker) + **77 интеграционных** на
+Testcontainers (PostgreSQL 16 / RabbitMQ 3.13 / Kafka 3.7; без Docker-демона
+пропускаются, сборка не падает).
 
 | Модуль | Unit | Интеграционные (Docker) |
 |---|---|---|
-| `common` | 14 (`EventJsonTest` 5, `MqPropertiesTest` 4, `ConfirmingPublisherTest` 5) | — |
-| `payment-service` | 21 (`PaymentServiceTest` 11 — `processOrderCreated` + идемпотентность; `OrderCreatedListenerTest` 10 — таблица ошибок RabbitMQ-consumer'а) | 4 (`PaymentApiIntegrationTest`) |
-| `inventory-service` | 4 (`InventoryServiceTest`) | — |
+| `common` | 123 (`KafkaConsumerPipelineTest` 31, `EventEnvelopeCodecTest` 16, `EventContractsTest` 15, `EventJsonTest` 9, `CorrelationContextTest` 9, `ConsumerMetricsTest` 8, `EventValidationTest` 6, `RecoveryMetricsTest` 7, `ConfirmingPublisherTest` 5, `DlqMetricsTest` 5, `MqPropertiesTest` 4, `SagaMetricsTest` 3, `CorrelationIdFilterTest` 3, `ProducerMetricsTest` 2) | — |
+| `order-service` | 73 (`OrderServiceTest` 36, `OutboxReplayerTest` 11, `OutboxRelayTest` 10, `PaymentCompletedListenerTest` 9, `KafkaOrderEventPublisherTest` 3, `OutboxOrderEventPublisherTest` 3, `KafkaModeContextSmokeTest` 1) | 48 (`SagaIntegrationTest` 6, `IdempotencyIntegrationTest` 8, `KafkaIntegrationTest` 7, `OrderApiIntegrationTest` 6, `RouteIntegrationTest` 6, `OutboxIntegrationTest` 6, `OutboxReplayIntegrationTest` 5, `ReliabilityIntegrationTest` 2, `OrderApiWithoutConsumerIntegrationTest` 1, `PublisherFailureIntegrationTest` 1) |
+| `payment-service` | 45 (`PaymentServiceTest` 26, `OrderCreatedListenerTest` 13, `OrderCreatedListenerMetricsTest` 6) | 29 (`FinalIncidentIntegrationTest` 8, `RecoveryIntegrationTest` 6, `BackpressureIntegrationTest` 4, `PaymentApiIntegrationTest` 4, `DlqReplayIntegrationTest` 3, `PaymentConcurrencyIntegrationTest` 2, `ObservabilityIntegrationTest` 2) |
+| `inventory-service` | 30 (`InventoryServiceTest` 18 (включая nested `Stage8Reservations`), `KafkaPaymentsEventsListenerTest` 8, `OrderCreatedListenerTest` 4) | — |
 | `notification-service` | 5 (`OrderEventListenerTest`) | — |
 | `audit-service` | 3 (`AuditListenerTest`) | — |
-| `order-service` | 23 (`OrderServiceTest` 14, `PaymentCompletedListenerTest` 9) | 23 (`KafkaIntegrationTest` 7, `OrderApiIntegrationTest` 6, `RouteIntegrationTest` 6, `ReliabilityIntegrationTest` 2, `OrderApiWithoutConsumerIntegrationTest` 1, `PublisherFailureIntegrationTest` 1) |
 
-Ключевые интеграционные классы (детали — в разделах «Этап 3», «Этап 4», «Этап 5»):
+Ключевые интеграционные классы (детали — в разделах соответствующих этапов):
 
 | Тест | Что проверяет |
 |---|---|
 | `OrderApiIntegrationTest` (6) | **E2E через RabbitMQ**: 201 `CREATED` → `PAID`; платёж `COMPLETED` в paymentdb; JSON событий (шпион-очередь) + один `correlationId`; retry E2E; 400/404/список |
 | `ReliabilityIntegrationTest` (2) | **retry/DLQ на реальном RabbitMQ**: transient → 4 доставки → DLQ с `x-retry-count=3`+`x-death`; non-retryable → сразу DLQ |
-| `PublisherFailureIntegrationTest` (1) | publisher confirms: broker down → `POST /api/orders` 500, заказ в БД — потеря не молчаливая |
-| `RouteIntegrationTest` (6) | **routing (этап 4)**: direct/topic/fanout, «чужой» ключ не течёт, сбой inventory не блокирует других consumer'ов |
-| `KafkaIntegrationTest` (7) | **Kafka (этап 5)**: полный путь OrderCreated→PaymentCompleted→PAID; один `orderId` → одна партиция; разные `orderId` → распределение; два consumer'а в группе делят партиции; перезапуск consumer'а с закоммиченного offset; transient → retry → DLT; non-retryable → сразу DLT |
+| `KafkaIntegrationTest` (7) | **Kafka (этап 5)**: полный платёжный путь; key=orderId → одна партиция; consumer group; manual offsets; retry → DLT |
+| `IdempotencyIntegrationTest` (8) | **этап 6**: дубли eventId — ровно одна бизнес-операция (marкер + DB-unique) |
+| `OutboxIntegrationTest` (6) / `OutboxReplayIntegrationTest` (5) | **этап 7/8F**: событие в outbox в одной транзакции с заказом; relay → Kafka; сбой relay → FAILED → replay → PROCESSED |
+| `SagaIntegrationTest` (6) | **этап 8/10**: saga happy (CONFIRMED) и компенсация (InventoryFailed → refund → CANCELLED); идемпотентные дубли; `mq.saga.compensations` с одним reason в обоих фазах |
+| `BackpressureIntegrationTest` (4) | **этап 8E**: prefetch/concurrency/max-poll.records ограничивают параллелизм |
+| `DlqReplayIntegrationTest` (3) | **этап 8C**: list/replay DLT, целевой replay по eventIds, метрики |
+| `PaymentConcurrencyIntegrationTest` (2) | **этап 8B**: конкурентные дубли — ровно один платёж |
+| `RecoveryIntegrationTest` (6) | **этап 8F**: `GET /internal/recovery` (outbox+DLT+saga) отражает состояние; Kafka down → pending, нет потери |
+| `ObservabilityIntegrationTest` (2) | **этап 9**: correlationId в метриках/логах, /actuator/prometheus отдаёт mq_* |
+| `FinalIncidentIntegrationTest` (8) | **этап 10**: полный сценарий инцидента (поток → slowdown → lag → краш+rebalance → дубли без дублей → poison → DLT → recovery) |
 
 ### Список тестов (этап 3, история)
 
@@ -3900,7 +3942,157 @@ Grafana-дашборд (профиль `observability`, этап 9) — те ж�
 
 ---
 
-**Этап 10 завершён.** Это финальный этап дорожной карты: проект объединяет
-RabbitMQ и Kafka, надёжность (ack/retry/DLQ/outbox), идемпотентность, saga
-с компенсациями, наблюдаемость (метрики/логи/Prometheus+Grafana) и полный
-учебный инцидент с runbook и post-mortem.
+**Этап 10 завершён.** Проект объединяет RabbitMQ и Kafka, надёжность
+(ack/retry/DLQ/outbox), идемпотентность, saga с компенсациями, наблюдаемость
+(метрики/логи/Prometheus+Grafana) и полный учебный инцидент с runbook и post-mortem.
+
+## Этап 11: финализация — аудит, доработка, финальная проверка
+
+Финальная проходка всего проекта по блокам: код, тесты, документация,
+Docker Compose, полная проверка.
+
+### Что сделано
+
+**Код (аудит + доработка):**
+- Проверены все 5 сервисов и модуль `common`: единый паттерн обработчиков
+  ошибок (Rabbit: manual ack + retry-очередь + DLX; Kafka: общий
+  `KafkaConsumerPipeline` с bounded retry + DLT), единая иерархия ошибок,
+  идемпотентность в каждом consumer'е (маркер eventId в одной транзакции
+  с бизнес-операцией).
+- Найдена и исправлена ошибка `DlqMetrics`: `recordReplayMessage(topic)`
+  инкрементировал тегированный счётчик, а `replayMessages()` читал
+  не-тегированный — в `GET /internal/dlq/metrics` «replayed» всегда был 0.
+- Приведены к единому стилю `application.yml` всех сервисов: datasource через
+  переменные окружения (`POSTGRES_HOST/PORT/DB/USER/PASSWORD` с дефолтами),
+  `hikari.maximum-pool-size`, `management.endpoint.health.show-details: always`,
+  единый logging-уровень `com.example.mq: INFO`. Исправлена тонкость
+  inventory-service: `management`/`logging` стояли внутри YAML-документа
+  профиля `kafka` и не действовали в RabbitMQ-режиме (актуаторы
+  metrics/prometheus не экспонировались).
+- Заглушки/TODO/FIXME/мёртвый код: отсутствуют.
+
+**Тесты:** добавлены пропуски покрытия — `DlqMetricsTest` (5, common: DLQ/
+processed/replay/dropped/error-rate) и `OrderCreatedListenerTest` (4, inventory:
+Rabbit-consumer — успех, poison, сбой сервиса поглощается, correlationId в MDC).
+Итог: **356 тестов** (279 unit + 77 интеграционных) — полный список в разделе
+«Список тестов (финальный, этап 11)».
+
+**Документация:** актуализированы «Структура репозитория» и «Список тестов»;
+разделы этапов 1–10 не менялись; добавлены `docs/POSTMORTEM-template.md`,
+`docs/POSTMORTEM-stage10.md`, `docs/RUNBOOK-8F.md`, `docs/stage9-flow.mmd`;
+`scripts/load-test.sh` (8E) и `scripts/incident.sh` (10).
+
+**Docker Compose:** профили `postgres`, `rabbitmq`, `kafka` (KRaft),
+`observability` (Prometheus+Grafana) — healthy-чеки, volume'ы, переменные
+окружения; сервисы читают подключения через env (дефолты — localhost).
+
+### Команды (финальная проверка)
+
+```bash
+# полная сборка + все тесты (E2E требуют Docker; без него пропускаются)
+mvn verify
+
+# только unit-тесты (без Docker)
+mvn test
+
+# отдельный модуль / отдельный класс
+mvn -pl payment-service test
+mvn -pl payment-service -Dtest=FinalIncidentIntegrationTest test
+
+# запуск (RabbitMQ-режим, дефолт)
+docker compose --profile postgres --profile rabbitmq up -d
+mvn -pl order-service spring-boot:run
+mvn -pl payment-service spring-boot:run
+mvn -pl inventory-service spring-boot:run
+mvn -pl notification-service spring-boot:run
+mvn -pl audit-service spring-boot:run
+
+# запуск (Kafka-режим, этапы 5–10)
+docker compose --profile postgres --profile kafka up -d
+mvn -pl order-service spring-boot:run -Dspring-boot.run.profiles=kafka
+mvn -pl payment-service spring-boot:run -Dspring-boot.run.profiles=kafka
+mvn -pl inventory-service spring-boot:run -Dspring-boot.run.profiles=kafka
+
+# наблюдаемость (этап 9)
+docker compose --profile observability up -d   # Prometheus :9090, Grafana :3000
+
+# инцидент (этап 10)
+./scripts/incident.sh
+```
+
+### Итоговая архитектура (Kafka-режим, этапы 7–10)
+
+```
+                         POST /api/orders (201 CREATED сразу)
+                                │
+                                ▼
+┌──────────────────────────── order-service :8080 ────────────────────────────┐
+│ OrderService: заказ + (Kafka-режим) событие в таблицу OUTBOX — 1 транзакция │
+│ OutboxRelay: poll → publish с ack → PROCESSED / retry+backoff / FAILED      │
+│ OutboxReplayer: replay FAILED (8F)      GET /internal/recovery (8F/10)      │
+│ Kafka-консумеры (через KafkaConsumerPipeline):                              │
+│   payments.events → PaymentCompleted (идемпотентно, PAID)                   │
+│   inventory.events → InventoryReserved (CONFIRMED) / InventoryFailed        │
+│                → SAGA-компенсация: refund + OrderCancelled (8, 10)          │
+└──────┬──────────────────────────────────────────▲────────────────────────────┘
+       │ orders.events (key=orderId, 3 партиции)  │
+       ▼                                          │
+┌─── Apache Kafka (KRaft) ─────────────────────────┴────────────────────────────┐
+│ orders.events / payments.events / inventory.events   +   *.dlt (8C)           │
+└──┬───────────────────────────────▲─────────────────────────┬──────────────────┘
+   │ (group payments-group, 2 инстанса) │ payments.events   │ (group inventory-group)
+   ▼                                   │                    ▼
+┌─ payment-service :8081/:8082 (2 инстанса) ─────┐   ┌─ inventory-service :8082 (kafka) ─┐
+│ OrderCreated → Payment PENDING→COMPLETED  │   │ PaymentCompleted → reserve        │
+│ маркер eventId + unique(order_id) (6)     │   │ маркер eventId + уникальность      │
+│ refund по PaymentRefunded (8)             │   │ (InventoryReserved/InventoryFailed)│
+│ симулятор: fail-all/decline-all/slowdown  │   └──────────────────────────────────────┘
+└──────────────────────────────────────────┘
+RabbitMQ-режим (дефолт, этапы 2–4): тот же платёжный путь через exchange/очереди
+(publisher confirms, manual ack, retry/DLQ), + доменная шина: topic exchange
+orders.exchange → payment/inventory/notification, fanout → audit-service.
+```
+
+### Изученные концепты (полный список)
+
+**RabbitMQ:** exchanges (direct/topic/fanout), routing key/binding, очереди,
+manual ack (ack/nack/requeue), publisher confirms, retry с exponential backoff
+через retry-очереди + TTL, DLX/DLQ (`x-retry-count`, `x-death`), prefetch/
+concurrency (backpressure, basic.qos), durable-сущности, Management UI.
+
+**Kafka:** топика/партиции, key → партиционирование, consumer groups и
+rebalance, manual offsets (commitAfter/commitAsync, offset в обработчике),
+semantics at-least-once и почему exactly-once «по бизнесу», DLT-топики +
+bounded retry, max.poll.records/fetch-настройки (backpressure), consumer lag.
+
+**Надёжность и паттерны:** идемпотентность (маркер eventId + бизнес-маркер
++ DB-unique — три уровня), transactional outbox (relay + replay FAILED),
+saga (choreography, компенсации: InventoryFailed → refund → OrderCancelled),
+идемпотентные компенсации, poison messages (INVALID_JSON/NON_RETRYABLE/
+UNKNOWN_EVENT_TYPE), целевой replay DLT по eventIds, head-of-line блокировка
+и защита от неё (drop после N неудач DLT), версионирование событий (envelope),
+корреляция и recovery-эндпоинт (`/internal/recovery`).
+
+**Наблюдаемость:** Micrometer (counters/timers/gauges: mq.consumer.*,
+mq.dlq.*, mq.outbox.*, mq.saga.*, mq.recovery.*), correlationId
+(HTTP → AMQP → Kafka → MDC-логи), Prometheus + Grafana, lag/queue depth
+сampler'ы, post-mortem и runbook как артефакты.
+
+**Инструменты:** Testcontainers (PostgreSQL/RabbitMQ/Kafka в тестах),
+Flyway (схема только из миграций), JUnit 5 + Mockito + Awaitility,
+Docker Compose profile'ы, нагрузочное тестирование (load-test.sh, incident.sh).
+
+### Критерии завершения проекта
+
+- [x] Все этапы 0–10 завершены, git-теги `stage-N`, каждый независимо запускаем;
+- [x] Код: единые паттерны обработчиков ошибок и идемпотентности во всех
+      сервисах; заглушек/TODO/FIXME нет; конфигурации выровнены;
+- [x] Тесты: 356 (279 unit + 77 интеграционных), `mvn verify` зелёный
+      (с Docker — все E2E; без Docker — unit зелёные, E2E skipped);
+- [x] Документация: README (этапы 1–11, команды, метрики, критерии),
+      post-mortem (шаблон + пример), runbook 8F, схема 9;
+- [x] Docker Compose: 4 профиля (postgres/rabbitmq/kafka/observability),
+      сервисы запускаются одним набором команд;
+- [x] Финальная проверка: полная сборка всех модулей, воспроизводимость
+      инцидента (скрипт + тест), система не теряет деньги, не дублирует
+      платежи и не блокирует поток при сбоях.

@@ -5,9 +5,11 @@ spring:
   application:
     name: order-service
   datasource:
-    url: jdbc:postgresql://localhost:5432/orderdb
-    username: app
-    password: app
+    url: jdbc:postgresql://${POSTGRES_HOST:localhost}:${POSTGRES_PORT:5432}/orderdb
+    username: ${POSTGRES_USER:app}
+    password: ${POSTGRES_PASSWORD:app}
+    hikari:
+      maximum-pool-size: 10
   jpa:
     hibernate:
       ddl-auto: validate   # схема только из Flyway-миграций
@@ -41,6 +43,9 @@ management:
         # + lag/dlq (этапы 8C/8E)
         # Этап 9: prometheus — scraping endpoint /actuator/prometheus
         include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      show-details: always
 
 logging:
   level:

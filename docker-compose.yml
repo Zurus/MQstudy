@@ -6,7 +6,7 @@ name: mq-study
 #   docker compose --profile postgres up -d          # этап 1 (сейчас)
 #   docker compose --profile postgres --profile rabbitmq up -d   # этап 2+
 #   docker compose --profile kafka up -d             # этап 5+
-#   docker compose --profile observability up -d     # этап 8
+#   docker compose --profile observability up -d     # этап 9 (самостоятельно или вместе с другими)
 
 services:
   postgres:
@@ -107,12 +107,10 @@ services:
       - prometheus_data:/prometheus
     # сервисы крутятся на хосте — хосту нужен имя изнутри контейнера
     # (Windows Docker Desktop: host.docker.internal есть из коробки;
-    #  Linux: host-gateway даёт то же имя)
+    #  Linux: host-gateway даёт то же имя). depends_on на брокеры намеренно
+    # нет: Prometheus scrapes сервисы на хосте, а kafka — в другом профиле.
     extra_hosts:
       - "host.docker.internal:host-gateway"
-    depends_on:
-      kafka:
-        condition: service_started
 
   grafana:
     image: grafana/grafana:11.1.0
