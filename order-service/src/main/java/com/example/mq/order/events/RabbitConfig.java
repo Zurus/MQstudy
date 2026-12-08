@@ -84,6 +84,12 @@ public class RabbitConfig {
         return new ConsumerMetrics(registry, "order-service");
     }
 
+    /** Этап 10: метрики saga-компенсаций (mq.saga.compensations). */
+    @Bean
+    public com.example.mq.common.metrics.SagaMetrics sagaMetrics(MeterRegistry registry) {
+        return new com.example.mq.common.metrics.SagaMetrics(registry, "order-service");
+    }
+
     /** Этап 9: метрики продюсера (mq.producer.messages.sent) для Rabbit-режима. */
     @Bean
     public ProducerMetrics producerMetrics(MeterRegistry registry) {

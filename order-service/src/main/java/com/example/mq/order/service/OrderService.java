@@ -68,6 +68,8 @@ public class OrderService {
     private final ConsumerFaultSimulator faultSimulator;
     private final OutboxFaultSimulator outboxFaultSimulator;
     private final OrderMapper mapper;
+    /** Этап 10: метрики компенсаций (mq.saga.compensations). */
+    private final com.example.mq.common.metrics.SagaMetrics sagaMetrics;
 
     public OrderService(OrderRepository repository,
                         OrderEventPublisher orderEvents,
@@ -75,7 +77,8 @@ public class OrderService {
                         ProcessedSagaEventRepository processedSagaEvents,
                         ConsumerFaultSimulator faultSimulator,
                         OutboxFaultSimulator outboxFaultSimulator,
-                        OrderMapper mapper) {
+                        OrderMapper mapper,
+                        com.example.mq.common.metrics.SagaMetrics sagaMetrics) {
         this.repository = repository;
         this.orderEvents = orderEvents;
         this.processedPaymentEvents = processedPaymentEvents;
@@ -83,6 +86,7 @@ public class OrderService {
         this.faultSimulator = faultSimulator;
         this.outboxFaultSimulator = outboxFaultSimulator;
         this.mapper = mapper;
+        this.sagaMetrics = sagaMetrics;
     }
 
     /**
@@ -229,7 +233,8 @@ public class OrderService {
      */
     @Transactional
     public void handleInventoryFailed(InventoryFailedEvent event) {
-        if (saveSagaMarker(event.eventId(), "INVENTORY_FAILED", event.orderId())) {
+        if (saveSagaMarkerWithReason(event.eventId(), "INVENTORY_FAILED", event.orderId(),
+                event.reason())) {
             return; // дубликат — компенсация уже запущена (или не нужна)
         }
 
@@ -247,9 +252,13 @@ public class OrderService {
             // Компенсирующее действие: вернуть платёж. Публикация в той же
             // транзакции, что и CANCELLING + маркер: OrderCancelled
             // «не потеряется» при крахе (outbox/Rabbit) и не уйдёт дважды
-            // (маркер eventId).
+            // (маркер eventId с причиной — см. saveSagaMarkerWithReason выше).
             orderEvents.publishOrderCancelled(OrderCancelledEvent.forOrder(
                     order.getId(), event.correlationId()));
+            // Этап 10: компенсация запущена — видно в метриках (phase=initiated)
+            if (sagaMetrics != null) {
+                sagaMetrics.recordInitiated(event.reason());
+            }
             log.info("Order {} CANCELLING: compensation INITIATED (OrderCancelled published, "
                             + "reason: {}). correlationId={}",
                     order.getId(), event.reason(), event.correlationId());
@@ -299,6 +308,11 @@ public class OrderService {
 
         order.markCancelled();
         repository.save(order);
+        // Этап 10: компенсация завершена — видно в метриках (phase=completed)
+        // с той же причиной, что была у начальной (из маркера INVENTORY_FAILED)
+        if (sagaMetrics != null) {
+            sagaMetrics.recordCompleted(compensationReasonOf(event.orderId()));
+        }
         log.info("Order {} CANCELLED: payment refund confirmed — compensation complete. "
                         + "correlationId={}",
                 order.getId(), event.correlationId());
@@ -310,6 +324,12 @@ public class OrderService {
      * @return true — дубликат (событие уже обработано; ничего не делать).
      */
     private boolean saveSagaMarker(UUID eventId, String eventType, UUID orderId) {
+        return saveSagaMarkerWithReason(eventId, eventType, orderId, null);
+    }
+
+    /** Этап 10: маркер с причиной (INVENTORY_FAILED -> reason сбоя). */
+    private boolean saveSagaMarkerWithReason(UUID eventId, String eventType, UUID orderId,
+                                             String reason) {
         if (processedSagaEvents.existsByEventId(eventId)) {
             log.info("DUPLICATE saga event (type={}, eventId={}, orderId={}): already processed "
                     + "— skipping (no state change, no re-publish).",
@@ -317,7 +337,7 @@ public class OrderService {
             return true;
         }
         try {
-            processedSagaEvents.save(ProcessedSagaEvent.of(eventId, eventType, orderId));
+            processedSagaEvents.save(ProcessedSagaEvent.of(eventId, eventType, orderId, reason));
             processedSagaEvents.flush();
             return false;
         } catch (DataIntegrityViolationException e) {
@@ -328,6 +348,28 @@ public class OrderService {
                     eventType, eventId, orderId);
             return true;
         }
+    }
+
+    // ==================== Этап 10: причина компенсации (метрики) ====================
+
+    /**
+     * Причина начальной saga-компенсации по заказу: подтягивается из
+     * маркера INVENTORY_FAILED (заполняется при запуске компенсации).
+     *
+     * <p>Нужно, чтобы метрика mq.saga.compensations{phase=completed} несла
+     * тот же reason, что {phase=initiated}: тогда initiated(reason) −
+     * completed(reason) — точный счётчик «висящих» компенсаций по причинам
+     * (GET /internal/recovery, компонент "saga"). Не найдено — null
+     * (recordCompleted нормализует в "unknown").
+     */
+    private String compensationReasonOf(UUID orderId) {
+        return processedSagaEvents
+                .findByOrderIdAndEventTypeOrderByProcessedAtDesc(orderId, "INVENTORY_FAILED")
+                .stream()
+                .map(ProcessedSagaEvent::getReason)
+                .filter(java.util.Objects::nonNull)
+                .findFirst()
+                .orElse(null);
     }
 
     // ==================== Отмена заказа (REST, этап 4) ====================

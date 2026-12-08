@@ -94,7 +94,10 @@ class OrderServiceTest {
         faultSimulator = new ConsumerFaultSimulator();
         outboxFaultSimulator = new OutboxFaultSimulator();
         service = new OrderService(repository, orderEvents, processedPaymentEvents,
-                processedSagaEvents, faultSimulator, outboxFaultSimulator, new OrderMapper());
+                processedSagaEvents, faultSimulator, outboxFaultSimulator, new OrderMapper(),
+                new com.example.mq.common.metrics.SagaMetrics(
+                        new io.micrometer.core.instrument.simple.SimpleMeterRegistry(),
+                        "order-service"));
     }
 
     private PaymentCompletedEvent paymentCompleted(UUID id) {
@@ -560,6 +563,58 @@ class OrderServiceTest {
         assertThat(order.getStatus()).isEqualTo(OrderStatus.CANCELLED);
         verify(repository).save(order);
         verifyNoEventsPublished();
+    }
+
+    /**
+     * Этап 10: метрики saga-компенсаций (mq.saga.compensations).
+     * Фаза initiated и completed несут ОДИНАКОВЫЙ reason (из маркера
+     * INVENTORY_FAILED в processed_saga_events.reason): по нему считается
+     * «висящая» компенсация — initiated(reason) − completed(reason).
+     */
+    @Test
+    void sagaCompensation_metrics_carrySameReasonInBothPhases() {
+        io.micrometer.core.instrument.simple.SimpleMeterRegistry registry =
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        OrderService svc = new OrderService(repository, orderEvents, processedPaymentEvents,
+                processedSagaEvents, faultSimulator, outboxFaultSimulator, new OrderMapper(),
+                new com.example.mq.common.metrics.SagaMetrics(registry, "order-service"));
+
+        UUID id = UUID.randomUUID();
+        Order order = Order.create("customer-1", amount);
+        order.markPaid();
+        when(repository.findById(id)).thenReturn(Optional.of(order));
+        when(processedSagaEvents.existsByEventId(any())).thenReturn(false);
+        when(processedSagaEvents.save(any(ProcessedSagaEvent.class)))
+                .thenAnswer(inv -> inv.getArgument(0));
+        when(repository.save(any(Order.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        // компенсация запущена: PAID -> CANCELLING + OrderCancelled
+        InventoryFailedEvent event = inventoryFailed(id);
+        svc.handleInventoryFailed(event);
+        assertThat(order.getStatus()).isEqualTo(OrderStatus.CANCELLING);
+        verify(orderEvents).publishOrderCancelled(any());
+
+        // маркер INVENTORY_FAILED хранит причину события — из него
+        // completed подтягивает reason (та же, что в initiated)
+        when(processedSagaEvents.findByOrderIdAndEventTypeOrderByProcessedAtDesc(
+                        id, "INVENTORY_FAILED"))
+                .thenReturn(List.of(ProcessedSagaEvent.of(
+                        event.eventId(), "INVENTORY_FAILED", id, event.reason())));
+
+        // компенсация завершена: CANCELLING -> CANCELLED (PaymentRefunded)
+        svc.handlePaymentRefunded(paymentRefunded(id));
+        assertThat(order.getStatus()).isEqualTo(OrderStatus.CANCELLED);
+
+        io.micrometer.core.instrument.Counter initiated = registry.get("mq.saga.compensations")
+                .tags("service", "order-service", "phase", "initiated",
+                        "reason", event.reason())
+                .counter();
+        io.micrometer.core.instrument.Counter completed = registry.get("mq.saga.compensations")
+                .tags("service", "order-service", "phase", "completed",
+                        "reason", event.reason())
+                .counter();
+        assertThat(initiated.count()).as("mq.saga.compensations{phase=initiated}").isEqualTo(1);
+        assertThat(completed.count()).as("mq.saga.compensations{phase=completed}").isEqualTo(1);
     }
 
     @Test

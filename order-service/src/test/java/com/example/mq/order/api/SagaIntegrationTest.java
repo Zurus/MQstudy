@@ -325,6 +325,64 @@ class SagaIntegrationTest {
         }
     }
 
+    /**
+     * 6) Этап 10: метрики saga-компенсаций (mq.saga.compensations).
+     * После InventoryFailed для оплаченного заказа
+     * {phase=initiated, reason} +1; после PaymentRefunded
+     * {phase=completed, ТОТ ЖЕ reason} +1 (reason подтягивается из маркера
+     * processed_saga_events.reason). «Висящие» компенсации
+     * (initiated − completed) по завершении сценария = 0.
+     */
+    @Test
+    void sagaCompensation_metrics_initiatedAndCompletedShareReason() {
+        TestRestTemplate inventoryRest = new TestRestTemplate();
+        final String reason = "out of stock (simulator)";
+        try {
+            double initiatedBefore = metricSagaCompensations("initiated", reason);
+            double completedBefore = metricSagaCompensations("completed", reason);
+
+            inventoryRest.exchange(inventoryBaseUrl + "/internal/simulator/out-of-stock",
+                    HttpMethod.POST, null, Void.class);
+
+            String orderId = createOrder("saga-10-metrics", "200.00", "product-1", 1);
+            await().atMost(40, TimeUnit.SECONDS).pollInterval(300, TimeUnit.MILLISECONDS)
+                    .until(() -> "CANCELLED".equals(orderStatus(orderId)));
+
+            // initiated: компенсация запущена (OrderCancelled опубликован)
+            double initiated = metricSagaCompensations("initiated", reason);
+            assertThat(initiated - initiatedBefore)
+                    .as("mq.saga.compensations{phase=initiated, reason=%s}", reason)
+                    .isEqualTo(1.0);
+            // completed: причина та же — «висящих» компенсаций нет
+            double completed = metricSagaCompensations("completed", reason);
+            assertThat(completed - completedBefore)
+                    .as("mq.saga.compensations{phase=completed, reason=%s}", reason)
+                    .isEqualTo(1.0);
+        } finally {
+            inventoryRest.exchange(inventoryBaseUrl + "/internal/simulator/out-of-stock",
+                    HttpMethod.DELETE, null, Void.class);
+        }
+    }
+
+    /**
+     * Сумма counter'а mq.saga.compensations{service=order-service,
+     * phase=..., reason=...} через actuator order-service (COUNT-статистика).
+     */
+    @SuppressWarnings("unchecked")
+    private double metricSagaCompensations(String phase, String reason) {
+        String url = "/actuator/metrics/mq.saga.compensations"
+                + "?tag=phase=" + phase
+                + "&tag=reason=" + java.net.URLEncoder.encode(reason, java.nio.charset.StandardCharsets.UTF_8);
+        ResponseEntity<Map> resp = rest.getForEntity(url, Map.class);
+        assertThat(resp.getStatusCode().value()).isEqualTo(200);
+        List<Map<String, Object>> measurements =
+                (List<Map<String, Object>>) resp.getBody().get("measurements");
+        return measurements == null ? 0.0 : measurements.stream()
+                .filter(m -> "COUNT".equals(m.get("statistic")))
+                .mapToDouble(m -> ((Number) m.get("value")).doubleValue())
+                .sum();
+    }
+
     // ============================ ХЕЛПЕРЫ ============================
 
     /**

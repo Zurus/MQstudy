@@ -17,8 +17,8 @@ partitions/keys/consumer groups, идемпотентность, saga, набл�
 | **6** | **Идемпотентность в БД: маркер eventId (маркер + бизнес-операция в одной транзакции), три уровня защиты (consumer / business / DB-unique)** | ✅ |
 | **7** | **Transactional outbox (Kafka-режим: событие пишется в outbox в той же транзакции, что и заказ; relay публикует из outbox в Kafka, retry + backoff + FAILED)** | ✅ |
 | **8** | **Saga с компенсациями (choreography на Kafka: order + payment + inventory, заказ CONFIRMED / компенсация до CANCELLED) + 8B — конкурентная обработка и идемпотентность + 8C — poison messages, DLQ и безопасный replay + 8D — контракт и версионирование событий + 8E — backpressure, конкурентность и нагрузочное тестирование + 8F — recovery, replay и восстановление после сбоев (Kafka/PostgreSQL/процессы)** | ✅ |
-| **9** | **Наблюдаемость: Micrometer-метрики (sent/received/processed/errors/retries/DLQ/processing time/lag/queue depth), correlationId (HTTP→RabbitMQ→Kafka→логи), Prometheus + Grafana (профиль `observability`)** | ✅ **текущий** |
-| 10 | (опц.) финальная полировка | ⏳ |
+| **9** | **Наблюдаемость: Micrometer-метрики (sent/received/processed/errors/retries/DLQ/processing time/lag/queue depth), correlationId (HTTP→RabbitMQ→Kafka→логи), Prometheus + Grafana (профиль `observability`)** | ✅ |
+| **10** | **Финальный учебный инцидент: большой поток → замедление payment-service → рост Kafka lag → падение инстанса + rebalance → повторные доставки → poison message → DLT → восстановление. Деньги не теряются, дублей платежей нет, поток не блокируется; post-mortem и runbook** | ✅ **текущий** |
 
 Каждый этап — git-тег `stage-N`, независимо запускаемый, с зелёными тестами.
 
@@ -3725,5 +3725,182 @@ E2E (Testcontainers, пропускаются без Docker-демона):
 
 ---
 
-**Этап 9 завершён.** Дальше по дорожной карте: **этап 10 — финальная
-полировка** (опционально).
+**Этап 9 завершён.** Дальше: **этап 10 — финальный учебный инцидент**
+(раздел ниже).
+
+---
+
+## Этап 10: финальный учебный инцидент — инцидент, который можно повторить
+
+Финальная цель: система переживает **целый сценарий бедствия** и после него
+оператор может ответить на вопросы: что произошло, где он был виден, что
+сделали, что в DLT, есть ли «висящие» компенсации — **без потери денег,
+без дублей платежей и без блокировки остальных заказов**.
+
+### Сценарий инцидента (что происходит по шагам)
+
+| # | Шаг | Что происходит | Что должно быть видно |
+|---|---|---|---|
+| 1 | Большой поток | 300 заказов через REST order-service | все payment COMPLETED, `mq.consumer.lag=0` |
+| 2 | payment-service медленный | платёжный шлюз отвечает 500 мс вместо ~50 (`/internal/simulator/slowdown?ms=500`) | `mq.consumer.lag` **наблюдаемо растёт**; backlog копится в Kafka, ничего не теряется |
+| 3 | Падение инстанса B | kill инстанса payment-service (одна из реплик) | rebalance consumer group `payments-group` 2→1; инстанс A забирает партиции; заказы, созданные пока B мёртв, обрабатывает A |
+| 4 | Рестарт B | инстанс B перезапущен | второй rebalance 1→2; in-flight сообщения доставляются **повторно** (at-least-once) |
+| 5 | Повторные доставки | те же eventId повторно | лог `DUPLICATE OrderCreated ... skipping`; **ровно один** платёж/маркер/PaymentCompleted на заказ (идемпотентность по eventId + `unique(order_id)`) |
+| 6 | Poison message | в `orders.events` запись с битым телом (`POST /internal/incident/poison` на order-service) | bounded retry исчерпан → запись в `orders.events.dlt` (reason `INVALID_JSON`); **остальные ключи/партиции не блокированы**; в DLT ровно одна запись |
+| 7 | «Лечение» | `DELETE /internal/simulator/slowdown` на обоих инстансах | backlog сгорает: lag → 0, все «здоровые» заказы COMPLETED |
+| 8 | Восстановление/итог | `GET /internal/recovery` (order/payment), DLT, метрики | `outbox.pending=0`, `saga.pending=0`, DLT=1 (poison), `lag=0`; post-mortem заполнен |
+
+### Как воспроизвести (три способа)
+
+**1) Операторский скрипт (Kafka-режим, два инстанса payment-service):**
+
+```bash
+# 0. брокеры
+docker compose --profile postgres --profile kafka up -d
+
+# 1. сам сценарий (порты 8080/8081/8082 должны быть свободны)
+./scripts/incident.sh
+# свой режим:
+N=100 SLOW_MS=1000 STOP_WAVE=20 SLOW_WAVE=50 ./scripts/incident.sh
+```
+
+Скрипт сам запускает order-service + payment-service A/B, гоняет волны
+заказов, замедляет шлюз, убивает/перезапускает инстанс B, шлёт poison и
+печатает сводку (метрики, DLT, /internal/recovery).
+
+**2) Вручную (сервисы уже запущены в Kafka-режиме, два инстанса на 8081/8082):**
+
+```bash
+# замедление шлюза (на обоих инстансах)
+curl -X POST "http://localhost:8081/internal/simulator/slowdown?ms=500"
+curl -X POST "http://localhost:8082/internal/simulator/slowdown?ms=500"
+# поток заказов (любым числом)
+curl -X POST http://localhost:8080/api/orders -H 'Content-Type: application/json' \
+     -d '{"customerId":"c1","productId":"p1","amount":100,"quantity":1}'
+# следить за lag (растёт):
+curl -s http://localhost:8081/actuator/metrics/mq.consumer.lag
+# падение инстанса B (kill процесса) -> заказы -> рестарт B -> lag сгорает
+# poison:
+curl -X POST http://localhost:8080/internal/incident/poison
+# DLT (ключ + причина) и метрики DLT:
+curl -s http://localhost:8081/internal/dlq/orders.events.dlt
+curl -s http://localhost:8081/internal/dlq/metrics
+# «лечение»:
+curl -X DELETE http://localhost:8081/internal/simulator/slowdown
+curl -X DELETE http://localhost:8082/internal/simulator/slowdown
+# сводка:
+curl -s http://localhost:8081/internal/recovery
+curl -s http://localhost:8080/internal/recovery   # компоненты outbox + saga
+```
+
+**3) Тестами (Testcontainers, один запуск = полный инцидент):**
+
+```bash
+# 8 сценариев инцидента: поток, медленный consumer, падение+rebalance,
+# повторные доставки, poison, падение Kafka, падение PostgreSQL + replay, метрики
+mvn -pl payment-service -Dtest=FinalIncidentIntegrationTest test
+# saga-метрики (initiated/completed с одинаковым reason)
+mvn -pl order-service -Dtest=SagaIntegrationTest test
+```
+
+### Метрики, которые смотрит оператор (инцидент «виден»)
+
+| Метрика (actuator/Prometheus) | Что значит | Ожидание в инциденте |
+|---|---|---|
+| `mq.consumer.lag` / `mq_consumer_lag` | отставание consumer'а (backlog) | 0 → пик N → 0 |
+| `mq.consumer.process.time` | ср. время обработки | растёт при замедлении шлюза |
+| `mq.consumer.active` | участников consumer group | 2 → 1 (падение B) → 2 |
+| `mq.consumer.errors` / `mq.consumer.error.rate` | ошибки обработки | +1 на poison |
+| `mq.dlq.events{dltTopic, reason}` | уходы в DLT по причинам | `INVALID_JSON` +1 (poison); `RETRY_EXHAUSTED` — при сбое БД |
+| `mq.dlq.size{dltTopic}` | размер DLT | 1 (пока не разобран) |
+| `mq.saga.compensations{phase, reason}` / `mq_saga_compensations_total` | saga-компенсации (запущены/завершены по причинам) | initiated−completed по reason = «висящие» (=0 после нормального сценария) |
+| `mq.outbox.pending/failed` (order-service) | outbox | 0 |
+| `payments COMPLETED` (БД, `SELECT count(*)`) | деньги | = числу «здоровых» заказов |
+
+Grafana-дашборд (профиль `observability`, этап 9) — те же метрики графами.
+
+### Логи, которые ищет оператор
+
+| Строка (grep) | Значение |
+|---|---|
+| `DUPLICATE OrderCreated` / `idempotent skip` | повторная доставка погашена — дубля платежа нет |
+| `POISON message` / `INVALID_JSON` | «яд» ушёл в DLT |
+| `rebalance` (Kafka, INFO) | consumer вошёл/выпал из группы (падение/рестарт инстанса) |
+| `Retries exhausted` / `sending ... to DLT` | bounded retry исчерпан, событие в DLT |
+| `PaymentRefunded` / `OrderCancelled` | saga-компенсация идёт/завершена |
+| `compensation INITIATED` / `compensation complete` (order-service) | фазы компенсации (связаны с метриками) |
+| `replay` (DLT/outbox) | ручное восстановление |
+
+### Как восстановить систему (краткий runbook)
+
+1. **lag растёт**: проверить `mq.consumer.process.time` и `mq.consumer.errors`.
+   - процесс.time высокий → шлюз/БД медленный: «вылечить» (снять slowdown,
+     починить зависимость) — backlog сгорит сам (lag → 0).
+   - errors растут → смотреть DLT: `GET /internal/dlq/{topic}`.
+2. **инстанс упал**: перезапустить; дождаться rebalance (2 участника —
+   `mq.consumer.active`); дождаться сгорания lag. Повторные доставки
+   безопасны (идемпотентность).
+3. **записи в DLT**: разбирать **точечно по eventIds**, не «всё сразу»:
+   - `RETRY_EXHAUSTED` (transient, например БД была мертва): починить причину
+     и `POST /internal/dlq/{topic}/replay {"eventIds":[...]}`;
+   - `INVALID_JSON` (poison): replay не поможет (тело битое) — найти источник
+     (кто публиковал) и исправить;
+   - после replay: повторить не страшно — идемпотентность по eventId.
+4. **«висящая» компенсация** (`/internal/recovery` → `saga.pending > 0`):
+   проверить `payments.events.dlt` / `orders.events.dlt` (не дошёл
+   PaymentRefunded?) и логи `PaymentRefunded`.
+5. **Проверка ита**: `lag=0`, `outbox.pending=0`, DLT разобран, count
+   COMPLETED = числу заказов, `unique(order_id)` — ни одного дубля.
+
+### Что добавлено на этапе 10 (файлы)
+
+| Файл | Назначение |
+|---|---|
+| `common/.../metrics/SagaMetrics.java` | counter `mq.saga.compensations{service, phase=initiated\|completed, reason}` + сводки (initiated/completed/pending по причинам) |
+| `common/.../recovery/RecoveryController.java` | `GET /internal/recovery` (общий): uptime + размеры DLT + компоненты-провайдеры |
+| `order-service/.../recovery/SagaRecoveryStatus.java` | компонент `saga` в `/internal/recovery` (initiated/completed/pending) |
+| `order-service/.../api/IncidentSimulatorController.java` | `POST /internal/incident/poison` (поисковое сообщение в `orders.events`) |
+| `order-service/.../db/migration/order/V7__saga_compensation_reason.sql` | колонка `processed_saga_events.reason` — причина компенсации для метрик |
+| `order-service/.../domain/ProcessedSagaEvent.java` | маркер saga-события с причиной |
+| `payment-service/.../api/FinalIncidentIntegrationTest.java` | E2E: 8 сценариев полного инцидента (два инстанса, Kafka + PG) |
+| `order-service/.../api/SagaIntegrationTest.java` (+тест) | E2E: метрики компенсации initiated/completed с одинаковым reason |
+| `order-service/.../service/OrderServiceTest.java` (+тест) | unit: метрики компенсации несут один reason в обеих фазах |
+| `scripts/incident.sh` | операторский сценарий инцидента (воспроизведение без тестов) |
+| `docs/POSTMORTEM-template.md` | шаблон post-mortem (blameless) |
+| `docs/POSTMORTEM-stage10.md` | заполненный post-mortem учебного инцидента |
+
+### Тесты этапа 10 (список)
+
+`FinalIncidentIntegrationTest` (payment-service, Testcontainers Kafka+PG,
+два экземпляра в одной consumer group):
+
+1. `largeTraffic_noEventLoss` — большой поток: 120 заказов, все COMPLETED, lag=0, DLT чист;
+2. `slowConsumer_lagGrows_noLoss` — медленный consumer: lag наблюдаемо растёт, backlog в Kafka; после «лечения» — все 30 обработаны, lag=0, DLT чист;
+3. `instanceCrash_rebalance_noEventLoss` — инстанс B падает (rebalance 2→1), заказы обрабатывает A; рестарт B (rebalance 1→2); на все 20 заказов — ровно по 1 платежу/маркеру/PaymentCompleted;
+4. `redelivery_noDuplicates` — повторная доставка (3 раза одно событие): ровно 1 платёж/маркер/PaymentCompleted; след в логах `DUPLICATE OrderCreated`;
+5. `poisonMessage_dlqAndNoBlocking` — poison (не-JSON) в DLT (`INVALID_JSON`); заказ в той же партиции ПОСЛЕ яда обработан; в DLT ровно 1 запись;
+6. `kafkaFailure_noLossNoDuplicates` — падение брокера: после рестарта новые заказы доставлены, старые не переработаны (ни потерь, ни дублей);
+7. `postgresFailure_eventsToDlt_thenReplay` — падение БД: события в DLT (`RETRY_EXHAUSTED`); точечный replay по eventIds — ровно один раз; повторный replay — no-op;
+8. `metricsReflectIncident_andSystemRecovers` — пик lag>0, `mq.dlq.events` и `mq.consumer.errors` выросли, lag виден в `/actuator/metrics`; после — lag=0, группа 2 участника, `/internal/recovery` жив.
+
+Связанные: `SagaIntegrationTest.sagaCompensation_metrics_initiatedAndCompletedShareReason` (E2E),
+`OrderServiceTest.sagaCompensation_metrics_carrySameReasonInBothPhases` (unit),
+`SagaMetricsTest` (common, unit), `RecoveryIntegrationTest`, `ObservabilityIntegrationTest` (этапы 8F/9).
+
+### Критерии завершения этапа 10
+
+- [x] Большой поток: система справляется — все заказы COMPLETED, lag=0;
+- [x] Медленный payment-service: lag **наблюдаемо растёт** (метрика), сообщения копятся в Kafka и не теряются; после «лечения» backlog сгорает;
+- [x] Падение инстанса: rebalance consumer group, оставшийся забирает партиции; заказы, созданные во время простоя, не теряются; после рестарта — повторные доставки **без дублей** (ровно один платёж);
+- [x] Poison message: уходит в DLT (reason `INVALID_JSON`), остальные сообщения (в т.ч. в той же партиции после яда) обрабатываются — поток не заблокирован;
+- [x] Деньги не теряются (count COMPLETED = числу «здоровых» заказов), дублей платежей нет (`unique(order_id)`), идемпотентность по eventId;
+- [x] Метрики отражают инцидент: lag, process.time, errors, dlq.events, consumer.active, saga.compensations; `GET /internal/recovery` (outbox + saga);
+- [x] Воспроизводимость: `./scripts/incident.sh` + `FinalIncidentIntegrationTest` + post-mortem (шаблон и заполненный пример);
+- [x] Unit-тесты зелёны без Docker (E2E пропускаются без Docker-демона).
+
+---
+
+**Этап 10 завершён.** Это финальный этап дорожной карты: проект объединяет
+RabbitMQ и Kafka, надёжность (ack/retry/DLQ/outbox), идемпотентность, saga
+с компенсациями, наблюдаемость (метрики/логи/Prometheus+Grafana) и полный
+учебный инцидент с runbook и post-mortem.

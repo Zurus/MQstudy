@@ -42,19 +42,41 @@ public class ProcessedSagaEvent {
     @Column(name = "processed_at", nullable = false)
     private Instant processedAt;
 
+    /**
+     * Этап 10: причина saga-компенсации (для маркера INVENTORY_FAILED —
+     * причина из InventoryFailed, например "out_of_stock"). Nullable:
+     * у других типов событий причины нет. Используется при завершении
+     * компенсации (PaymentRefunded), чтобы метрика
+     * mq.saga.compensations{phase=completed} несла тот же reason, что и
+     * {phase=initiated} (счёт «висящих» компенсаций по причинам).
+     */
+    @Column(name = "reason", length = 64)
+    private String reason;
+
     protected ProcessedSagaEvent() {
         // для JPA
     }
 
     private ProcessedSagaEvent(UUID eventId, String eventType, UUID orderId, Instant processedAt) {
+        this(eventId, eventType, orderId, processedAt, null);
+    }
+
+    private ProcessedSagaEvent(UUID eventId, String eventType, UUID orderId, Instant processedAt,
+                               String reason) {
         this.eventId = eventId;
         this.eventType = eventType;
         this.orderId = orderId;
         this.processedAt = processedAt;
+        this.reason = reason;
     }
 
     public static ProcessedSagaEvent of(UUID eventId, String eventType, UUID orderId) {
         return new ProcessedSagaEvent(eventId, eventType, orderId, Instant.now());
+    }
+
+    /** Этап 10: маркер с причиной (INVENTORY_FAILED -> причина сбоя). */
+    public static ProcessedSagaEvent of(UUID eventId, String eventType, UUID orderId, String reason) {
+        return new ProcessedSagaEvent(eventId, eventType, orderId, Instant.now(), reason);
     }
 
     public UUID getEventId() {
@@ -71,5 +93,9 @@ public class ProcessedSagaEvent {
 
     public Instant getProcessedAt() {
         return processedAt;
+    }
+
+    public String getReason() {
+        return reason;
     }
 }

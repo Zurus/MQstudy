@@ -1,0 +1,12 @@
+-- Этап 10 (финальный инцидент, наблюдаемость компенсаций):
+-- причина saga-компенсации в маркере события.
+--
+-- When PaymentRefunded завершает компенсацию (CANCELLING -> CANCELLED),
+-- order-service должен пометить метрику mq.saga.compensations{phase=completed}
+-- с тем же reason, что у phase=initiated (InventoryFailed), чтобы оператор
+-- видел пары initiated/completed по одной причине (свободный reason у
+-- completed не позволит посчитать «висящие» компенсации).
+--
+-- Колонка nullable: у маркеров INVENTORY_RESERVED / PAYMENT_REFUNDED
+-- причины нет; заполняется только для INVENTORY_FAILED.
+ALTER TABLE processed_saga_events ADD COLUMN reason VARCHAR(64);
