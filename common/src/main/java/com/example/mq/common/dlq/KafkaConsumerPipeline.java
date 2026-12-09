@@ -111,6 +111,12 @@ public class KafkaConsumerPipeline {
      * Может быть null (старый конструктор без метрик) — finish() учитывает.
      */
     private final ConsumerMetrics consumerMetrics;
+    /**
+     * Этап 12: реестр JSON Schema (локальный аналог Schema Registry).
+     * Может быть null (конструкторы без схем) — тогда payload не валидируется
+     * по схеме, только контрактом конверта и классом схемы.
+     */
+    private final com.example.mq.common.contract.EventSchemaRegistry schemaRegistry;
 
     /**
      * Неудачные попытки публикации В DLT по записи (topic-partition-offset).
@@ -119,22 +125,25 @@ public class KafkaConsumerPipeline {
     private final Map<String, AtomicInteger> dltPublishFailures = new ConcurrentHashMap<>();
 
     /**
-     * Этап 8E: конструктор с метриками производительности (processing time,
-     * error/retry rate) — бэны сервисов передают общий для сервиса
-     * {@link ConsumerMetrics} (тег service).
+     * Этап 8E + 12: конструктор с метриками производительности (processing
+     * time, error/retry rate) И JSON Schema (этап 12) — бены сервисов
+     * передают общий для сервиса {@link ConsumerMetrics} (тег service) и
+     * {@link com.example.mq.common.contract.EventSchemaRegistry#defaultRegistry()}.
      */
     public KafkaConsumerPipeline(KafkaTemplate<String, String> kafka,
                                  MqProperties properties,
                                  DlqMetrics metrics,
                                  ConsumerMetrics consumerMetrics,
                                  String dltTopic,
-                                 ObjectMapper objectMapper) {
+                                 ObjectMapper objectMapper,
+                                 com.example.mq.common.contract.EventSchemaRegistry schemaRegistry) {
         this.kafka = kafka;
         this.properties = properties;
         this.metrics = metrics;
         this.consumerMetrics = consumerMetrics;
         this.dltTopic = dltTopic;
         this.codec = new EventEnvelopeCodec(objectMapper);
+        this.schemaRegistry = schemaRegistry;
     }
 
     /**
@@ -146,7 +155,20 @@ public class KafkaConsumerPipeline {
                                  DlqMetrics metrics,
                                  String dltTopic,
                                  ObjectMapper objectMapper) {
-        this(kafka, properties, metrics, null, dltTopic, objectMapper);
+        this(kafka, properties, metrics, null, dltTopic, objectMapper, null);
+    }
+
+    /**
+     * Этап 8E: конструктор с метриками производительности (processing time,
+     * error/retry rate) — без JSON Schema (этап 12).
+     */
+    public KafkaConsumerPipeline(KafkaTemplate<String, String> kafka,
+                                 MqProperties properties,
+                                 DlqMetrics metrics,
+                                 ConsumerMetrics consumerMetrics,
+                                 String dltTopic,
+                                 ObjectMapper objectMapper) {
+        this(kafka, properties, metrics, consumerMetrics, dltTopic, objectMapper, null);
     }
 
     /**
@@ -288,6 +310,26 @@ public class KafkaConsumerPipeline {
                     env.eventType() + " eventVersion=" + env.eventVersion()
                             + " (" + EventContracts.supportedRange(env.eventType()) + ")");
             return;
+        }
+
+        // 3.5) Этап 12: JSON Schema (локальный аналог Schema Registry):
+        // payload обязан проходить схему СВОЙ версии. Смена типа, потеря
+        // обязательного поля, значение вне enum — несовместимое изменение
+        // в данных: retry не поможет, запись -> DLT (SCHEMA_VIOLATION) + ERROR-лог.
+        if (schemaRegistry != null) {
+            var violations = schemaRegistry.validatePayload(
+                    env.eventType(), env.effectiveVersion(), env.payload());
+            if (!violations.isEmpty()) {
+                log.error("SCHEMA VIOLATION in {} (key={}, offset={}): payload violates "
+                                + "JSON schema for {} v{}: {}. Sending to DLT {}",
+                        record.topic(), record.key(), record.offset(), env.eventType(),
+                        env.effectiveVersion(), violations, dltTopic);
+                finish(expectedType, startNanos, "error", DlqReasons.SCHEMA_VIOLATION);
+                toDlt(record, ack, DlqReasons.SCHEMA_VIOLATION,
+                        "payload violates JSON schema for " + env.eventType()
+                                + " v" + env.effectiveVersion() + ": " + violations);
+                return;
+            }
         }
 
         // 4) payload -> класс схемы (битое/чужое тело -> SCHEMA_VIOLATION)

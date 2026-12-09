@@ -40,21 +40,22 @@ class EventEnvelopeCodecTest {
     @Test
     void encode_producesExpectedEnvelopeStructure() throws Exception {
         // contract test: producer публикует ожидаемую структуру конверта
-        OrderCreatedEvent v3 = OrderCreatedEvent.forOrder(
+        // (этап 12: текущая версия OrderCreated — v4)
+        OrderCreatedEvent v4 = OrderCreatedEvent.forOrder(
                 ORDER_ID, "customer-1", new BigDecimal("123.45"),
                 "product-1", 2, "web", "corr-42");
 
-        String json = codec.encode("OrderCreated", v3);
+        String json = codec.encode("OrderCreated", v4);
         JsonNode env = mapper.readTree(json);
 
         // все 6 полей конверта — на месте и названы ожидаемо
         assertThat(env.fieldNames()).toIterable()
                 .containsExactlyInAnyOrder("eventId", "eventType", "eventVersion",
                         "occurredAt", "correlationId", "payload");
-        assertThat(env.get("eventId").asText()).isEqualTo(v3.eventId().toString());
+        assertThat(env.get("eventId").asText()).isEqualTo(v4.eventId().toString());
         assertThat(env.get("eventType").asText()).isEqualTo("OrderCreated");
-        assertThat(env.get("eventVersion").asInt()).isEqualTo(3); // версия схемы v3
-        assertThat(env.get("occurredAt").asText()).isEqualTo(v3.occurredAt().toString());
+        assertThat(env.get("eventVersion").asInt()).isEqualTo(4); // версия схемы v4 (этап 12)
+        assertThat(env.get("occurredAt").asText()).isEqualTo(v4.occurredAt().toString());
         assertThat(env.get("correlationId").asText()).isEqualTo("corr-42");
 
         // данные — ВНУТРИ payload (схема события не смешана с конвертом)
@@ -64,6 +65,8 @@ class EventEnvelopeCodecTest {
         assertThat(payload.get("orderId").asText()).isEqualTo(ORDER_ID.toString());
         assertThat(payload.get("amount").isNumber()).isTrue();
         assertThat(payload.get("channel").asText()).isEqualTo("web");
+        // этап 12: опциональное поле со значением null — отсутствует в JSON
+        assertThat(payload.has("discountCode")).isFalse();
         // мета-поля не продублированы в payload
         assertThat(payload.has("eventId")).isFalse();
         assertThat(payload.has("eventVersion")).isFalse();
@@ -71,7 +74,7 @@ class EventEnvelopeCodecTest {
         // обратное преобразование: конверт -> событие текущей схемы
         EventEnvelope decoded = codec.decode(json, "OrderCreated");
         OrderCreatedEvent back = codec.toEvent(decoded, OrderCreatedEvent.class);
-        assertThat(back).isEqualTo(v3);
+        assertThat(back).isEqualTo(v4);
     }
 
     @Test
@@ -81,27 +84,102 @@ class EventEnvelopeCodecTest {
                 ORDER_ID, "customer-old", new BigDecimal("10.00"), "corr-old");
         JsonNode env = mapper.readTree(codec.encode("OrderCreated", v1));
         assertThat(env.get("eventVersion").asInt()).isEqualTo(1);
-        assertThat(env.get("payload").get("productId").isNull()).isTrue();
-        assertThat(env.get("payload").get("channel").isNull()).isTrue();
+        // этап 12: опциональные null-поля (productId/channel) — ОТСУТСТВУЮТ
+        // из JSON (не "поле": null); consumer нормализует обратным образом
+        assertThat(env.get("payload").has("productId")).isFalse();
+        assertThat(env.get("payload").has("channel")).isFalse();
+    }
+
+    // ==================== ЭТАП 12: producer-side контракт (JSON Schema) ====================
+
+    /**
+     * Codec с реестром JSON Schema (этап 12) — ровно как в сервисах:
+     * KafkaOrderEventPublisher/KafkaPaymentEventPublisher/KafkaInventoryEventPublisher
+     * передают EventSchemaRegistry.defaultRegistry().
+     */
+    private EventEnvelopeCodec codecWithRegistry() {
+        return new EventEnvelopeCodec(mapper,
+                com.example.mq.common.contract.EventSchemaRegistry.defaultRegistry());
+    }
+
+    @Test
+    void encode_withSchemaRegistry_validCurrentVersion_published() throws Exception {
+        // contract test: producer публикует ВАЛИДНОЕ событие (текущая версия
+        // v4 c новым опциональным discountCode) — payload проходит JSON
+        // Schema СВОЕЙ версии ДО отправки в топик
+        OrderCreatedEvent v4 = OrderCreatedEvent.forOrder(
+                ORDER_ID, "customer-1", new BigDecimal("123.45"),
+                "product-1", 2, "web", "SAVE10", "corr-42");
+        String json = codecWithRegistry().encode("OrderCreated", v4);
+
+        JsonNode env = mapper.readTree(json);
+        assertThat(env.get("eventVersion").asInt()).isEqualTo(4);
+        assertThat(env.get("payload").get("discountCode").asText()).isEqualTo("SAVE10");
+        // consumer читает то же самое: decode + toEvent
+        OrderCreatedEvent back = codec.toEvent(codec.decode(json, "OrderCreated"),
+                OrderCreatedEvent.class);
+        assertThat(back).isEqualTo(v4);
+    }
+
+    @Test
+    void encode_withSchemaRegistry_missingRequiredField_rejected() {
+        // producer ОТКЛОНЯЕТ несовместимое событие (reject до публикации):
+        // v4 требует orderId, а его нет — InvalidEventException, в топик
+        // событие не попадёт
+        OrderCreatedEvent broken = new OrderCreatedEvent(UUID.randomUUID(), 4, null,
+                "c1", new BigDecimal("1.00"), "p1", 1, null, null,
+                java.time.Instant.now(), "x");
+        assertThatThrownBy(() -> codecWithRegistry().encode("OrderCreated", broken))
+                .isInstanceOf(EventEnvelopeCodec.InvalidEventException.class)
+                .hasMessageContaining("orderId");
+    }
+
+    @Test
+    void encode_withSchemaRegistry_enumValueOutsideVocabulary_rejected() {
+        // producer отклоняет событие со значением вне словаря enum (v3:
+        // OUT_OF_STOCK/BACKORDER) — свободный текст в failureCode не
+        // пройдёт новую схему
+        com.example.mq.common.InventoryFailedEvent broken =
+                new com.example.mq.common.InventoryFailedEvent(
+                        UUID.randomUUID(), 3, UUID.randomUUID(), "some text",
+                        "NOT_IN_ENUM", java.time.Instant.now(), "x");
+        assertThatThrownBy(() -> codecWithRegistry().encode("InventoryFailed", broken))
+                .isInstanceOf(EventEnvelopeCodec.InvalidEventException.class)
+                .hasMessageContaining("failureCode");
+    }
+
+    @Test
+    void encode_withSchemaRegistry_previousVersionStaleProducersStillPublish() throws Exception {
+        // «старый» producer (v2, без channel/discountCode) остаётся
+        // совместимым: его payload проходит схему v2 — backward
+        // compatibility проверяется и на стороне producer'а
+        OrderCreatedEvent v2 = new OrderCreatedEvent(UUID.randomUUID(), 2,
+                ORDER_ID, "c1", new BigDecimal("5.00"), "p1", 1, null, null,
+                java.time.Instant.now(), "x");
+        String json = codecWithRegistry().encode("OrderCreated", v2);
+        JsonNode env = mapper.readTree(json);
+        assertThat(env.get("eventVersion").asInt()).isEqualTo(2);
+        assertThat(env.get("payload").has("channel")).isFalse(); // null-поля отсутствуют
     }
 
     // ==================== КОНСЬЮМЕР: текущая и предыдущие версии ====================
 
     @Test
-    void decode_currentVersion_v3_withChannel() throws Exception {
-        OrderCreatedEvent v3 = OrderCreatedEvent.forOrder(
+    void decode_currentVersion_v4_withChannel() throws Exception {
+        // этап 12: текущая версия OrderCreated — v4 (+ опциональный discountCode)
+        OrderCreatedEvent v4 = OrderCreatedEvent.forOrder(
                 ORDER_ID, "customer-1", new BigDecimal("123.45"),
                 "product-1", 2, "web", "corr-42");
-        String json = codec.encode("OrderCreated", v3);
+        String json = codec.encode("OrderCreated", v4);
 
         EventEnvelope env = codec.decode(json, "OrderCreated");
         assertThat(env.legacy()).isFalse();
-        assertThat(env.eventVersion()).isEqualTo(3);
+        assertThat(env.eventVersion()).isEqualTo(4);
         assertThat(EventContracts.versionStatus(env.eventType(), env.eventVersion()))
                 .isEqualTo(EventContracts.VersionStatus.SUPPORTED);
 
         OrderCreatedEvent back = codec.toEvent(env, OrderCreatedEvent.class);
-        assertThat(back).isEqualTo(v3);
+        assertThat(back).isEqualTo(v4);
     }
 
     @Test

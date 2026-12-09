@@ -235,7 +235,9 @@ public class KafkaConfig {
                                                         ObjectMapper objectMapper) {
         // Этап 9: ConsumerMetrics — processing time + received/processed/errors
         return new KafkaConsumerPipeline(kafka, properties, metrics, consumerMetrics,
-                KafkaConstants.PAYMENTS_EVENTS_DLT, objectMapper);
+                KafkaConstants.PAYMENTS_EVENTS_DLT, objectMapper,
+                // Этап 12: JSON Schema (локальный аналог Schema Registry)
+                com.example.mq.common.contract.EventSchemaRegistry.defaultRegistry());
     }
 
     @Bean
@@ -245,7 +247,9 @@ public class KafkaConfig {
                                                          ConsumerMetrics consumerMetrics,
                                                          ObjectMapper objectMapper) {
         return new KafkaConsumerPipeline(kafka, properties, metrics, consumerMetrics,
-                KafkaConstants.INVENTORY_EVENTS_DLT, objectMapper);
+                KafkaConstants.INVENTORY_EVENTS_DLT, objectMapper,
+                // Этап 12: JSON Schema (локальный аналог Schema Registry)
+                com.example.mq.common.contract.EventSchemaRegistry.defaultRegistry());
     }
 
     /** Инспекция/replay DLT payments.events.dlt. */

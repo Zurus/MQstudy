@@ -183,15 +183,18 @@ public class InventoryService {
 
         // Симулятор «склада» (детерминированный сценарий InventoryFailed) —
         // работает и для legacy-событий без товара, как в этапе 4.
-        if (simulator.outOfStock(orderId)) {
-            String reason = "out of stock (simulator)";
+        // Этап 12: причина — значение словаря (enum в JSON Schema v3);
+        // failureCode — единственный источник правды (outOfStock — legacy-хелпер).
+        com.example.mq.common.InventoryFailureReason code = simulator.failureCode(orderId);
+        if (code != null) {
+            String reason = code.name();
             reservations.save(productId == null
                     ? Reservation.failed(orderId, reason, correlationId)
                     : Reservation.failed(orderId, productId, quantity, reason, correlationId));
             log.info("Order {} reservation FAILED: {} (product={}, qty={}, correlationId={})",
                     orderId, reason, productId, quantity, correlationId);
             eventPublisher.publishInventoryFailed(InventoryFailedEvent.forOrder(
-                    orderId, reason, correlationId));
+                    orderId, reason, code, correlationId));
             return;
         }
 
@@ -209,14 +212,15 @@ public class InventoryService {
         InventoryItem item = items.findByProductId(productId).orElse(null);
         if (item == null) {
             saveFailed(orderId, productId, quantity,
-                    "unknown product: " + productId, correlationId);
+                    "unknown product: " + productId,
+                    com.example.mq.common.InventoryFailureReason.OUT_OF_STOCK, correlationId);
             return;
         }
         if (item.getAvailableQuantity() < quantity) {
             saveFailed(orderId, productId, quantity,
                     "not enough stock for " + productId + " (available="
                             + item.getAvailableQuantity() + ", requested=" + quantity + ")",
-                    correlationId);
+                    com.example.mq.common.InventoryFailureReason.OUT_OF_STOCK, correlationId);
             return;
         }
 
@@ -233,14 +237,17 @@ public class InventoryService {
                 orderId, productId, quantity, correlationId));
     }
 
-    /** Отказ: FAILED-строка + InventoryFailed (в той же транзакции). */
+    /** Отказ: FAILED-строка + InventoryFailed (в той же транзакции).
+     *  Этап 12: + failureCode (контролируемый словарь, enum в JSON Schema). */
     private void saveFailed(UUID orderId, String productId, int quantity,
-                            String reason, String correlationId) {
+                            String reason,
+                            com.example.mq.common.InventoryFailureReason failureCode,
+                            String correlationId) {
         reservations.save(Reservation.failed(orderId, productId, quantity, reason, correlationId));
         log.info("Order {} reservation FAILED: {} (product={}, qty={}, correlationId={})",
                 orderId, reason, productId, quantity, correlationId);
         eventPublisher.publishInventoryFailed(InventoryFailedEvent.forOrder(
-                orderId, reason, correlationId));
+                orderId, reason, failureCode, correlationId));
     }
 
     /**

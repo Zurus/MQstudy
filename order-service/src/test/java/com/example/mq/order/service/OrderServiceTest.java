@@ -3,6 +3,7 @@ package com.example.mq.order.service;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import com.example.mq.common.EventContracts;
 import com.example.mq.common.InventoryFailedEvent;
 import com.example.mq.common.InventoryReservedEvent;
 import com.example.mq.common.OrderCancelledEvent;
@@ -126,9 +127,11 @@ class OrderServiceTest {
         assertThat(event.amount()).isEqualByComparingTo(amount);
         assertThat(event.occurredAt()).isNotNull();
         assertThat(event.correlationId()).isEqualTo("corr-1");
-        // Этап 8D: событие несёт версию схемы (текущая — v3;
-        // createOrder пока не использует опциональный channel)
-        assertThat(event.eventVersion()).isEqualTo(3);
+        // Этап 8D/12: событие несёт ТЕКУЩУЮ версию схемы из контракта
+        // (этап 12: v4 — добавлен опциональный discountCode; createOrder
+        // его пока не использует — поле в payload просто отсутствует).
+        assertThat(event.eventVersion())
+                .isEqualTo(EventContracts.ORDER_CREATED.currentVersion());
     }
 
     @Test

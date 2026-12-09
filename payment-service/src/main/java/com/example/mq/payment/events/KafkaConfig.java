@@ -180,7 +180,9 @@ public class KafkaConfig {
                                                        ConsumerMetrics consumerMetrics,
                                                        ObjectMapper objectMapper) {
         return new KafkaConsumerPipeline(kafka, properties, metrics, consumerMetrics,
-                KafkaConstants.ORDERS_EVENTS_DLT, objectMapper);
+                KafkaConstants.ORDERS_EVENTS_DLT, objectMapper,
+                // Этап 12: JSON Schema (локальный аналог Schema Registry)
+                com.example.mq.common.contract.EventSchemaRegistry.defaultRegistry());
     }
 
     /**

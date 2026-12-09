@@ -1,0 +1,18 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "InventoryFailed v3",
+  "description": "Этап 12: + новое значение enum (BACKORDER) в failureCode. Backward-совместимо: consumer читает код как String и реагирует генерично (компенсация не зависит от причины); значения вне enum отклоняются (SCHEMA_VIOLATION -> DLT).",
+  "type": "object",
+  "required": ["orderId", "reason"],
+  "properties": {
+    "orderId": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "reason": { "type": "string", "minLength": 1 },
+    "failureCode": {
+      "type": "string",
+      "enum": ["OUT_OF_STOCK", "BACKORDER"]
+    }
+  }
+}

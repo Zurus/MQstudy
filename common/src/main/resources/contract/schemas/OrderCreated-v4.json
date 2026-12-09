@@ -1,0 +1,19 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "OrderCreated v4",
+  "description": "Этап 12: + discountCode (ОПЦИОНАЛЬНО) — пример backward-совместимой эволюции под управлением JSON Schema.",
+  "type": "object",
+  "required": ["orderId", "customerId", "amount", "productId", "quantity"],
+  "properties": {
+    "orderId": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "customerId": { "type": "string", "minLength": 1 },
+    "amount": { "type": "number" },
+    "productId": { "type": "string", "minLength": 1 },
+    "quantity": { "type": "integer", "minimum": 1 },
+    "channel": { "type": "string", "minLength": 1 },
+    "discountCode": { "type": "string", "minLength": 1 }
+  }
+}

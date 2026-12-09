@@ -121,5 +121,16 @@
             <artifactId>spring-boot-starter-test</artifactId>
             <scope>test</scope>
         </dependency>
+        <!--
+            Этап 12: JSON Schema — валидация payload'а событий на стороне
+            consumer'а (KafkaConsumerPipeline) и producer'а (EventEnvelopeCodec).
+            Локальный аналог Confluent Schema Registry: схемы лежат в
+            common/src/main/resources/contract/schemas и загружаются в
+            EventSchemaRegistry при старте (с проверкой backward-совместимости).
+        -->
+        <dependency>
+            <groupId>com.networknt</groupId>
+            <artifactId>json-schema-validator</artifactId>
+        </dependency>
     </dependencies>
 </project>

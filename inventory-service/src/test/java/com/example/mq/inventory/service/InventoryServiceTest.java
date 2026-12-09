@@ -122,14 +122,14 @@ class InventoryServiceTest {
     @Test
     void processOrderCreated_whenOutOfStock_shouldFailAndPublishFailed() {
         when(reservations.existsById(orderId)).thenReturn(false);
-        when(simulator.outOfStock(orderId)).thenReturn(true);
+        when(simulator.failureCode(orderId)).thenReturn(com.example.mq.common.InventoryFailureReason.OUT_OF_STOCK);
 
         service.processOrderCreated(legacyEvent);
 
         ArgumentCaptor<Reservation> captor = ArgumentCaptor.forClass(Reservation.class);
         verify(reservations).save(captor.capture());
         assertThat(captor.getValue().getStatus()).isEqualTo(ReservationStatus.FAILED);
-        assertThat(captor.getValue().getFailureReason()).contains("out of stock");
+        assertThat(captor.getValue().getFailureReason()).contains("OUT_OF_STOCK");
 
         ArgumentCaptor<InventoryFailedEvent> failedCaptor =
                 ArgumentCaptor.forClass(InventoryFailedEvent.class);
@@ -181,7 +181,7 @@ class InventoryServiceTest {
         void paymentCompleted_whenStockAvailable_shouldDecrementStockAndPublishReserved() {
             InventoryItem item = InventoryItem.of("product-1", 10);
             when(reservations.existsById(orderId)).thenReturn(false);
-            when(simulator.outOfStock(orderId)).thenReturn(false);
+            when(simulator.failureCode(orderId)).thenReturn(null);
             when(items.findByProductId("product-1")).thenReturn(Optional.of(item));
 
             PaymentCompletedEvent event = paymentCompleted("product-1", 3);
@@ -212,7 +212,7 @@ class InventoryServiceTest {
         void paymentCompleted_whenNotEnoughStock_shouldFailWithReasonAndPublishFailed() {
             InventoryItem item = InventoryItem.of("product-1", 2);
             when(reservations.existsById(orderId)).thenReturn(false);
-            when(simulator.outOfStock(orderId)).thenReturn(false);
+            when(simulator.failureCode(orderId)).thenReturn(null);
             when(items.findByProductId("product-1")).thenReturn(Optional.of(item));
 
             PaymentCompletedEvent event = paymentCompleted("product-1", 5);
@@ -240,7 +240,7 @@ class InventoryServiceTest {
         @Test
         void paymentCompleted_whenProductUnknown_shouldFailAndPublishFailed() {
             when(reservations.existsById(orderId)).thenReturn(false);
-            when(simulator.outOfStock(orderId)).thenReturn(false);
+            when(simulator.failureCode(orderId)).thenReturn(null);
             when(items.findByProductId("product-x")).thenReturn(Optional.empty());
 
             PaymentCompletedEvent event = paymentCompleted("product-x", 1);
@@ -275,7 +275,7 @@ class InventoryServiceTest {
         void paymentCompleted_simulatorOutOfStock_shouldFailWithSimulatorReason() {
             // детерминированный сценарий «кончилось на складе» (симулятор)
             when(reservations.existsById(orderId)).thenReturn(false);
-            when(simulator.outOfStock(orderId)).thenReturn(true);
+            when(simulator.failureCode(orderId)).thenReturn(com.example.mq.common.InventoryFailureReason.OUT_OF_STOCK);
 
             PaymentCompletedEvent event = paymentCompleted("product-1", 1);
             service.processPaymentCompleted(event.eventId(), orderId, "product-1", 1, "corr-8");
@@ -283,8 +283,34 @@ class InventoryServiceTest {
             ArgumentCaptor<Reservation> captor = ArgumentCaptor.forClass(Reservation.class);
             verify(reservations).save(captor.capture());
             assertThat(captor.getValue().getStatus()).isEqualTo(ReservationStatus.FAILED);
-            assertThat(captor.getValue().getFailureReason()).contains("simulator");
+            assertThat(captor.getValue().getFailureReason()).contains("OUT_OF_STOCK");
             verify(eventPublisher).publishInventoryFailed(any(InventoryFailedEvent.class));
+            verify(eventPublisher, never()).publishInventoryReserved(any());
+        }
+
+        @Test
+        void paymentCompleted_simulatorNewEnumValue_BACKORDER_shouldFailWithThatCode() {
+            // этап 12: новое значение enum (BACKORDER) — сервис публикует
+            // InventoryFailed c failureCode из словаря (enum в JSON Schema v3),
+            // версия события — текущая (v3)
+            when(reservations.existsById(orderId)).thenReturn(false);
+            when(simulator.failureCode(orderId)).thenReturn(
+                    com.example.mq.common.InventoryFailureReason.BACKORDER);
+
+            PaymentCompletedEvent event = paymentCompleted("product-1", 1);
+            service.processPaymentCompleted(event.eventId(), orderId, "product-1", 1, "corr-8");
+
+            ArgumentCaptor<Reservation> captor = ArgumentCaptor.forClass(Reservation.class);
+            verify(reservations).save(captor.capture());
+            assertThat(captor.getValue().getStatus()).isEqualTo(ReservationStatus.FAILED);
+            assertThat(captor.getValue().getFailureReason()).contains("BACKORDER");
+
+            ArgumentCaptor<InventoryFailedEvent> failedCaptor =
+                    ArgumentCaptor.forClass(InventoryFailedEvent.class);
+            verify(eventPublisher).publishInventoryFailed(failedCaptor.capture());
+            assertThat(failedCaptor.getValue().failureCode()).isEqualTo("BACKORDER");
+            assertThat(failedCaptor.getValue().eventVersion())
+                    .isEqualTo(InventoryFailedEvent.CURRENT_VERSION);
             verify(eventPublisher, never()).publishInventoryReserved(any());
         }
 
@@ -295,7 +321,7 @@ class InventoryServiceTest {
                     new BigDecimal("10.00"), "product-2", 4, "corr-8");
             InventoryItem item = InventoryItem.of("product-2", 100);
             when(reservations.existsById(orderId)).thenReturn(false);
-            when(simulator.outOfStock(orderId)).thenReturn(false);
+            when(simulator.failureCode(orderId)).thenReturn(null);
             when(items.findByProductId("product-2")).thenReturn(Optional.of(item));
 
             service.processOrderCreated(event);
@@ -355,6 +381,10 @@ class InventoryServiceTest {
                 });
                 when(reservations.existsById(orderId))
                         .thenAnswer(inv -> reservationStore.containsKey(orderId));
+                // последовательно с existsById (в реальной БД — тот же
+                // транзакционный снэпшот: existsById=true гарантирует строку)
+                when(reservations.findById(orderId))
+                        .thenAnswer(inv -> java.util.Optional.ofNullable(reservationStore.get(orderId)));
                 when(reservations.save(any(Reservation.class))).thenAnswer(inv -> {
                     Reservation r = inv.getArgument(0);
                     Reservation prev = reservationStore.putIfAbsent(r.getId(), r);
@@ -384,7 +414,7 @@ class InventoryServiceTest {
             // unique(event_id) на маркере: ровно один резерв, ровно одно событие.
             DbMock db = new DbMock();
             db.wire();
-            when(simulator.outOfStock(orderId)).thenReturn(false);
+            when(simulator.failureCode(orderId)).thenReturn(null);
             // каждый «консьюмер» читает СВОЮ копию строки остатка (read-modify-write)
             when(items.findByProductId("product-1"))
                     .thenAnswer(inv -> Optional.of(InventoryItem.of("product-1", 10)));
@@ -417,12 +447,13 @@ class InventoryServiceTest {
         void paymentCompleted_twoConcurrentDifferentEvents_sameBusinessKey_exactlyOneReservation() throws Exception {
             // «дублирующая БИЗНЕС-операция из двух потоков»: разные eventId
             // (два разных события), один и тот же бизнес-ключ orderId+productId.
-            // Оба проходят проверку маркера; гонка разрешается
-            // unique(order_id, product_id): один резерв, одно событие;
-            // маркер проигравшего откатился вместе с транзакцией.
+            // Оба проходят проверку маркера; гонка разрешается либо unique
+            // (order_id, product_id) (проигравший откатился), либо «уже есть
+            // резерв» (no-op после коммита). Инвариант: один резерв, одно
+            // событие (см. assertions).
             DbMock db = new DbMock();
             db.wire();
-            when(simulator.outOfStock(orderId)).thenReturn(false);
+            when(simulator.failureCode(orderId)).thenReturn(null);
             when(items.findByProductId("product-1"))
                     .thenAnswer(inv -> Optional.of(InventoryItem.of("product-1", 10)));
 
@@ -441,8 +472,16 @@ class InventoryServiceTest {
             assertThat(db.reservationStore).hasSize(1);
             assertThat(db.reservationStore.get(orderId).getStatus())
                     .isEqualTo(ReservationStatus.RESERVED);
-            // маркер проигравшего откатился — остался только победителя
-            assertThat(db.markerStore).hasSize(1);
+            // маркер: 1 или 2 — две легитимные последовательности гонки:
+            // a) B видит existsById=false до коммита A -> DIVE на unique
+            //    (order_id, product_id) -> вся транзакция B (включая маркер)
+            //    откатилась — маркер 1;
+            // b) B видит existsById=true ПОСЛЕ коммита A -> no-op, и его
+            //    маркер eventId=b коммитится вместе с no-op (событие b
+            //    действительно обработано: «уже зарезервировано») — маркер 2.
+            // Бизнес-инвариант одинаков: ровно ОДИН резерв, ОДНО событие.
+            assertThat(db.markerStore.size()).as("маркер: откат no-op (1) или no-op после коммита (2)")
+                    .isBetween(1, 2);
             verify(eventPublisher, times(1)).publishInventoryReserved(any());
             verify(eventPublisher, never()).publishInventoryFailed(any());
             errors.forEach(t -> assertThat(t).isInstanceOf(DataIntegrityViolationException.class));
@@ -482,7 +521,7 @@ class InventoryServiceTest {
             when(reservations.existsById(orderId)).thenReturn(false, true);
             when(reservations.findById(orderId))
                     .thenReturn(Optional.of(db.reservationStore.get(orderId)));
-            when(simulator.outOfStock(orderId)).thenReturn(false);
+            when(simulator.failureCode(orderId)).thenReturn(null);
             when(items.findByProductId("product-1"))
                     .thenAnswer(inv -> Optional.of(InventoryItem.of("product-1", 10)));
 
@@ -510,7 +549,7 @@ class InventoryServiceTest {
             // redelivery проходит успешно с первого раза.
             DbMock db = new DbMock();
             db.wire();
-            when(simulator.outOfStock(orderId)).thenReturn(false);
+            when(simulator.failureCode(orderId)).thenReturn(null);
             when(items.findByProductId("product-1"))
                     .thenAnswer(inv -> Optional.of(InventoryItem.of("product-1", 10)));
             faultSimulator.arm(ConsumerFaultSimulator.FaultPoint.BEFORE_MARKER);
@@ -539,7 +578,7 @@ class InventoryServiceTest {
             // маркер, и резерв — redelivery повторяет обработку с нуля.
             DbMock db = new DbMock();
             db.wire();
-            when(simulator.outOfStock(orderId)).thenReturn(false);
+            when(simulator.failureCode(orderId)).thenReturn(null);
             when(items.findByProductId("product-1"))
                     .thenAnswer(inv -> Optional.of(InventoryItem.of("product-1", 10)));
             faultSimulator.arm(ConsumerFaultSimulator.FaultPoint.AFTER_MARKER);

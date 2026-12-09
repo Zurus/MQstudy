@@ -1,0 +1,15 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "OrderCreated v1",
+  "description": "Этапы 2-7: заказ без товара. payload = данные события (без мета-полей конверта).",
+  "type": "object",
+  "required": ["orderId", "customerId", "amount"],
+  "properties": {
+    "orderId": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "customerId": { "type": "string", "minLength": 1 },
+    "amount": { "type": "number" }
+  }
+}

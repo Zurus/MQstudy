@@ -29,7 +29,7 @@ class EventContractsTest {
 
     @ParameterizedTest
     @CsvSource({
-            "OrderCreated, 1, 3",
+            "OrderCreated, 1, 4",
             "OrderPaid, 1, 1",
             "OrderCancelled, 1, 1",
             "OrderConfirmed, 1, 1",
@@ -37,7 +37,7 @@ class EventContractsTest {
             "PaymentCompleted, 1, 2",
             "PaymentRefunded, 1, 1",
             "InventoryReserved, 1, 2",
-            "InventoryFailed, 1, 1"
+            "InventoryFailed, 1, 3"
     })
     void ranges(String type, int oldest, int current) {
         EventContracts.Contract c = EventContracts.contractOf(type);
@@ -88,7 +88,7 @@ class EventContractsTest {
     @Test
     void supportedRange_messageForDlt() {
         assertThat(EventContracts.supportedRange("OrderCreated"))
-                .isEqualTo("OrderCreated: supported 1..3");
+                .isEqualTo("OrderCreated: supported 1..4");
         assertThat(EventContracts.supportedRange("TotallyNewEvent"))
                 .isEqualTo("TotallyNewEvent: unknown event type");
     }

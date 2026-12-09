@@ -70,7 +70,10 @@ public class KafkaOrderEventPublisher implements com.example.mq.order.outbox.Ord
                                     ProducerMetrics producerMetrics) {
         this.kafka = kafka;
         this.objectMapper = objectMapper;
-        this.codec = new EventEnvelopeCodec(objectMapper);
+                // Этап 12: producer-side контракт — payload валидируется JSON
+        // Schema СВОЕЙ версии до публикации (несовместимое -> отклонено)
+        this.codec = new EventEnvelopeCodec(objectMapper,
+                com.example.mq.common.contract.EventSchemaRegistry.defaultRegistry());
         this.producerMetrics = producerMetrics;
     }
 

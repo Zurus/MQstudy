@@ -63,7 +63,10 @@ public class KafkaPaymentEventPublisher {
         this.kafka = kafka;
         this.objectMapper = objectMapper;
         this.properties = properties;
-        this.codec = new EventEnvelopeCodec(objectMapper);
+                // Этап 12: producer-side контракт — payload валидируется JSON
+        // Schema СВОЕЙ версии до публикации (несовместимое -> отклонено)
+        this.codec = new EventEnvelopeCodec(objectMapper,
+                com.example.mq.common.contract.EventSchemaRegistry.defaultRegistry());
         this.producerMetrics = producerMetrics;
     }
 

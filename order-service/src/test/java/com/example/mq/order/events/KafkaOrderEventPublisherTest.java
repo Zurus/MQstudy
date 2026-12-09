@@ -1,5 +1,6 @@
 package com.example.mq.order.events;
 
+import com.example.mq.common.EventContracts;
 import com.example.mq.common.KafkaConstants;
 import com.example.mq.common.OrderConfirmedEvent;
 import com.example.mq.common.OrderCreatedEvent;
@@ -121,7 +122,8 @@ class KafkaOrderEventPublisherTest {
                 "correlationId", "payload");
         assertThat(env.get("eventId").asText()).isEqualTo(event.eventId().toString());
         assertThat(env.get("eventType").asText()).isEqualTo("OrderCreated");
-        assertThat(env.get("eventVersion").asInt()).isEqualTo(3);
+        assertThat(env.get("eventVersion").asInt())
+                .isEqualTo(EventContracts.ORDER_CREATED.currentVersion());
         assertThat(env.get("occurredAt").asText()).isEqualTo(event.occurredAt().toString());
         assertThat(env.get("correlationId").asText()).isEqualTo("corr-42");
         JsonNode payload = env.get("payload");

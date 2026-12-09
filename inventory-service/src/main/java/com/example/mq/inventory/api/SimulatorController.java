@@ -6,6 +6,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
@@ -55,6 +56,40 @@ public class SimulatorController {
     }
 
     /**
+     * Этап 12: глобальный режим отказа с НОВЫМ значением enum
+     * (например, code=BACKORDER): любой резерв → FAILED + InventoryFailed
+     * с failureCode=BACKORDER. Проверяет, что добавление значения enum не
+     * ломает consumer'ов (backward compatibility).
+     */
+    @PostMapping("/failure-code")
+    public ResponseEntity<Void> failAllWithCode(@RequestParam("code") String code) {
+        simulator.failAll(parseFailureCode(code));
+        return ResponseEntity.noContent().build();
+    }
+
+    /** Этап 12: снять глобальный режим (в т.ч. out-of-stock, т.к. он — частный случай). */
+    @DeleteMapping("/failure-code")
+    public ResponseEntity<Void> clearFailAllWithCode() {
+        simulator.clearFailAll();
+        return ResponseEntity.noContent().build();
+    }
+
+    /** Этап 12: отказ для одного заказа с конкретной причиной (code=BACKORDER). */
+    @PostMapping("/failure-code/{orderId}")
+    public ResponseEntity<Void> failWithCode(@PathVariable UUID orderId,
+                                             @RequestParam("code") String code) {
+        simulator.markFailed(orderId, parseFailureCode(code));
+        return ResponseEntity.noContent().build();
+    }
+
+    /** Этап 12: снять режим для одного заказа. */
+    @DeleteMapping("/failure-code/{orderId}")
+    public ResponseEntity<Void> clearFailWithCode(@PathVariable UUID orderId) {
+        simulator.clearFailed(orderId);
+        return ResponseEntity.noContent().build();
+    }
+
+    /**
      * Этап 8B: один разовый сбой обработки события ВНУТРИ транзакции
      * (между проверкой и записью маркера / между маркером и бизнес-операцией).
      * Транзакция откатится целиком — redelivery повторит обработку с нуля
@@ -79,6 +114,17 @@ public class SimulatorController {
         } catch (IllegalArgumentException e) {
             throw new NotFoundException("Unknown fault point: " + point
                     + " (expected: before-marker, after-marker)");
+        }
+    }
+
+    private static com.example.mq.common.InventoryFailureReason parseFailureCode(String code) {
+        try {
+            return com.example.mq.common.InventoryFailureReason.valueOf(
+                    code.toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            throw new NotFoundException("Unknown failure code: " + code
+                    + " (expected: " + java.util.Arrays.toString(
+                    com.example.mq.common.InventoryFailureReason.values()) + ")");
         }
     }
 }

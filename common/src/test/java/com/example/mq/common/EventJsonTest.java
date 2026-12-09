@@ -34,22 +34,22 @@ class EventJsonTest {
             .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
 
     @Test
-    void orderCreatedEvent_v3_serializesToExpectedJson() throws Exception {
+    void orderCreatedEvent_v4_serializesToExpectedJson() throws Exception {
         OrderCreatedEvent event = OrderCreatedEvent.forOrder(
                 UUID.randomUUID(), "customer-1", new BigDecimal("123.45"),
                 "product-1", 2, "web", "corr-42");
 
         JsonNode node = mapper.valueToTree(event);
 
-        // все поля контракта v3 присутствуют и названы ожидаемо
-        // (productId/quantity — этап 8; channel — этап 8D, опционально)
+        // все поля контракта присутствуют и названы ожидаемо
+        // (productId/quantity — этап 8; channel — этап 8D; discountCode — этап 12)
         assertThat(node.fieldNames()).toIterable()
                 .containsExactlyInAnyOrder("eventId", "eventVersion", "orderId",
                         "customerId", "amount", "productId", "quantity", "channel",
-                        "occurredAt", "correlationId");
+                        "discountCode", "occurredAt", "correlationId");
         assertThat(node.get("eventId").asText()).isEqualTo(event.eventId().toString());
-        // этап 8D: версия схемы payload'а
-        assertThat(node.get("eventVersion").asInt()).isEqualTo(3);
+        // этап 12: версия схемы payload'а
+        assertThat(node.get("eventVersion").asInt()).isEqualTo(4);
         assertThat(node.get("orderId").asText()).isEqualTo(event.orderId().toString());
         assertThat(node.get("customerId").asText()).isEqualTo("customer-1");
         // сумма — JSON-число, а не строка
@@ -201,9 +201,13 @@ class EventJsonTest {
         InventoryFailedEvent failed =
                 InventoryFailedEvent.forOrder(orderId, "out of stock", "corr-3");
         JsonNode failedNode = mapper.valueToTree(failed);
+        // v1 (legacy): failureCode отсутствует в payload'е (null — поле не сериализуется значением)
         assertThat(failedNode.fieldNames()).toIterable().containsExactlyInAnyOrder(
-                "eventId", "eventVersion", "orderId", "reason", "occurredAt", "correlationId");
+                "eventId", "eventVersion", "orderId", "reason", "failureCode",
+                "occurredAt", "correlationId");
         assertThat(failedNode.path("reason").asText()).isEqualTo("out of stock");
+        assertThat(failedNode.path("failureCode").isNull()).isTrue();
+        assertThat(failedNode.path("eventVersion").asInt()).isEqualTo(1);
         InventoryFailedEvent failedBack = mapper.readValue(
                 failedNode.toString(), InventoryFailedEvent.class);
         assertThat(failedBack).isEqualTo(failed);

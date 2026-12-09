@@ -33,6 +33,9 @@
         <testcontainers.version>1.20.4</testcontainers.version>
         <!-- Kafka-клиент (этап 5): совпадает с kafka.version из Boot BOM -->
         <kafka-clients.version>3.7.2</kafka-clients.version>
+        <!-- JSON Schema (этап 12: управление контрактами событий). 1.5.x —
+             актуальная ветка networknt: JsonSchemaFactory + SpecVersion. -->
+        <json-schema-validator.version>1.5.4</json-schema-validator.version>
     </properties>
 
     <dependencyManagement>
@@ -43,6 +46,13 @@
                 <version>${testcontainers.version}</version>
                 <type>pom</type>
                 <scope>import</scope>
+            </dependency>
+            <!-- Этап 12: валидация payload'а событий по JSON Schema
+                 (локальный аналог Schema Registry — EventSchemaRegistry). -->
+            <dependency>
+                <groupId>com.networknt</groupId>
+                <artifactId>json-schema-validator</artifactId>
+                <version>${json-schema-validator.version}</version>
             </dependency>
         </dependencies>
     </dependencyManagement>

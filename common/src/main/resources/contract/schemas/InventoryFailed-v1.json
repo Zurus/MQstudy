@@ -1,0 +1,14 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "InventoryFailed v1",
+  "description": "Legacy (этапы 4-8): человекочитаемая причина, свободный текст. failureCode появляется в v2.",
+  "type": "object",
+  "required": ["orderId", "reason"],
+  "properties": {
+    "orderId": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "reason": { "type": "string", "minLength": 1 }
+  }
+}

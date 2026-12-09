@@ -525,7 +525,7 @@ class KafkaConsumerPipelineTest {
         ProducerRecord<String, String> dl = captureDlt();
         assertThat(dl.topic()).isEqualTo(dlt);
         assertThat(reason(dl).startsWith(DlqReasons.UNSUPPORTED_EVENT_VERSION)).isTrue();
-        assertThat(reason(dl)).contains("OrderCreated", "eventVersion=99", "1..3");
+        assertThat(reason(dl)).contains("OrderCreated", "eventVersion=99", "1..4");
         // исходный тип сохранён (для replay)
         assertThat(new String(dl.headers().lastHeader(KafkaConstants.EVENT_TYPE_HEADER).value()))
                 .isEqualTo("OrderCreated");
@@ -652,6 +652,170 @@ class KafkaConsumerPipelineTest {
 
         verify(ack).acknowledge();
         assertThat(reason(captureDlt()).startsWith(DlqReasons.BUSINESS_RULE_VIOLATION)).isTrue();
+    }
+
+    // ==================== ЭТАП 12: JSON Schema (локальный Schema Registry) ====================
+
+    /**
+     * Pipeline с валидацией payload'а по JSON Schema (этап 12) — ровно как
+     * в сервисах: KafkaConfig передаёт EventSchemaRegistry.defaultRegistry().
+     */
+    private KafkaConsumerPipeline pipelineWithSchemaRegistry() {
+        return new KafkaConsumerPipeline(kafka, properties, metrics, null, dlt, objectMapper,
+                com.example.mq.common.contract.EventSchemaRegistry.defaultRegistry());
+    }
+
+    @Test
+    void stage12_schemaRegistry_currentVersion_v4_processed() throws Exception {
+        // contract test: producer публикует валидное событие ТЕКУЩЕЙ версии
+        // (v4: + опциональный discountCode), consumer его читает
+        OrderCreatedEvent v4 = OrderCreatedEvent.forOrder(
+                UUID.fromString("11111111-1111-1111-1111-111111111111"),
+                "customer-1", new java.math.BigDecimal("100.00"),
+                "product-1", 1, "web", "SAVE10", "corr-12");
+        String value = new EventEnvelopeCodec(objectMapper).encode("OrderCreated", v4);
+        ConsumerRecord<String, String> r = record("OrderCreated", value);
+        var handlerCalls = new java.util.concurrent.atomic.AtomicInteger();
+
+        pipelineWithSchemaRegistry().processVersioned(r, ack, "OrderCreated",
+                OrderCreatedEvent.class, null, null, e -> handlerCalls.incrementAndGet());
+
+        assertThat(handlerCalls.get()).isEqualTo(1);
+        verify(ack).acknowledge();
+        verify(kafka, never()).send(any(ProducerRecord.class)); // DLT не трогается
+        assertThat(metrics.dlqEvents(dlt)).isZero();
+    }
+
+    @Test
+    void stage12_schemaRegistry_previousVersions_v1_and_v2_processed() {
+        // contract test: consumer читает ПРЕДЫДУЩИЕ версии (v1 — эпоха 2-7,
+        // v2 — эпоха 8): каждый payload валиден по схеме СВОЙ версии
+        String v1 = envelopeJson("OrderCreated", 1,
+                "{\"orderId\":\"22222222-2222-2222-2222-222222222222\","
+                        + "\"customerId\":\"c-old\",\"amount\":10.0}");
+        ConsumerRecord<String, String> r1 = record("OrderCreated", v1);
+        var handlerCalls = new java.util.concurrent.atomic.AtomicInteger();
+        pipelineWithSchemaRegistry().processVersioned(r1, ack, "OrderCreated",
+                OrderCreatedEvent.class, null, null, e -> handlerCalls.incrementAndGet());
+        assertThat(handlerCalls.get()).as("v1 обработан").isEqualTo(1);
+        verify(ack).acknowledge();
+
+        String v2 = envelopeJson("OrderCreated", 2,
+                "{\"orderId\":\"33333333-3333-3333-3333-333333333333\","
+                        + "\"customerId\":\"c-old\",\"amount\":20.0,"
+                        + "\"productId\":\"product-1\",\"quantity\":2}");
+        ConsumerRecord<String, String> r2 = record("OrderCreated", v2);
+        pipelineWithSchemaRegistry().processVersioned(r2, ack, "OrderCreated",
+                OrderCreatedEvent.class, null, null, e -> handlerCalls.incrementAndGet());
+        assertThat(handlerCalls.get()).as("v2 обработан").isEqualTo(2);
+        assertThat(metrics.dlqEvents(dlt)).as("в DLT ничего не ушло").isZero();
+    }
+
+    @Test
+    void stage12_schemaRegistry_incompatibleChange_typeChanged_rejectedToDlt() {
+        // consumer ОТКЛОНЯЕТ несовместимое изменение: amount — строка вместо
+        // числа (последствие опасной «смены типа поля»). retry бесполезен:
+        // сразу DLT (SCHEMA_VIOLATION), handler не запускается, ack после DLT.
+        String value = envelopeJson("OrderCreated", 4,
+                "{\"orderId\":\"22222222-2222-2222-2222-222222222222\","
+                        + "\"customerId\":\"c1\",\"amount\":\"100.00\","
+                        + "\"productId\":\"product-1\",\"quantity\":1}");
+        ConsumerRecord<String, String> r = record("OrderCreated", value);
+        var handlerCalls = new java.util.concurrent.atomic.AtomicInteger();
+
+        pipelineWithSchemaRegistry().processVersioned(r, ack, "OrderCreated",
+                OrderCreatedEvent.class, null, null, e -> handlerCalls.incrementAndGet());
+
+        assertThat(handlerCalls.get()).isZero();
+        verify(ack).acknowledge(); // после подтверждения записи в DLT
+        ProducerRecord<String, String> dl = captureDlt();
+        assertThat(dl.topic()).isEqualTo(dlt);
+        String rsn = reason(dl);
+        assertThat(rsn.startsWith(DlqReasons.SCHEMA_VIOLATION)).isTrue();
+        assertThat(rsn).contains("OrderCreated", "v4");
+        assertThat(metrics.dlqEvents(dlt)).isEqualTo(1);
+    }
+
+    @Test
+    void stage12_schemaRegistry_incompatibleChange_missingRequiredField_rejectedToDlt() {
+        // consumer отклоняет несовместимое изменение: исчезло обязательное
+        // поле productId (field removal) — старый consumer не может работать.
+        String value = envelopeJson("OrderCreated", 4,
+                "{\"orderId\":\"22222222-2222-2222-2222-222222222222\","
+                        + "\"customerId\":\"c1\",\"amount\":10.0}");
+        ConsumerRecord<String, String> r = record("OrderCreated", value);
+        var handlerCalls = new java.util.concurrent.atomic.AtomicInteger();
+
+        pipelineWithSchemaRegistry().processVersioned(r, ack, "OrderCreated",
+                OrderCreatedEvent.class, null, null, e -> handlerCalls.incrementAndGet());
+
+        assertThat(handlerCalls.get()).isZero();
+        verify(ack).acknowledge();
+        String rsn = reason(captureDlt());
+        assertThat(rsn.startsWith(DlqReasons.SCHEMA_VIOLATION)).isTrue();
+        assertThat(rsn).contains("productId");
+    }
+
+    @Test
+    void stage12_schemaRegistry_newEnumValue_BACKORDER_processed() {
+        // новое значение enum (v3: + BACKORDER) НЕ ломает consumer: событие
+        // валидно по схеме v3, handler получает код как String (генеричная
+        // реакция — компенсация не зависит от причины)
+        String value = envelopeJson("InventoryFailed", 3,
+                "{\"orderId\":\"44444444-4444-4444-4444-444444444444\","
+                        + "\"reason\":\"backorder\",\"failureCode\":\"BACKORDER\"}");
+        ConsumerRecord<String, String> r = record("InventoryFailed", value);
+        AtomicReference<com.example.mq.common.InventoryFailedEvent> seen = new AtomicReference<>();
+
+        pipelineWithSchemaRegistry().processVersioned(r, ack, "InventoryFailed",
+                com.example.mq.common.InventoryFailedEvent.class, null, null,
+                seen::set);
+
+        assertThat(seen.get()).isNotNull();
+        assertThat(seen.get().failureCode()).isEqualTo("BACKORDER");
+        verify(ack).acknowledge();
+        assertThat(metrics.dlqEvents(dlt)).isZero();
+    }
+
+    @Test
+    void stage12_schemaRegistry_enumValueOutsideVocabulary_rejectedToDlt() {
+        // failureCode вне словаря enum (свободный текст): значение не из
+        // контролируемого vocab — несовместимые ДАННЫЕ -> DLT без retry
+        String value = envelopeJson("InventoryFailed", 3,
+                "{\"orderId\":\"44444444-4444-4444-4444-444444444444\","
+                        + "\"reason\":\"custom\",\"failureCode\":\"TYPO_IN_CODE\"}");
+        ConsumerRecord<String, String> r = record("InventoryFailed", value);
+        var handlerCalls = new java.util.concurrent.atomic.AtomicInteger();
+
+        pipelineWithSchemaRegistry().processVersioned(r, ack, "InventoryFailed",
+                com.example.mq.common.InventoryFailedEvent.class, null, null,
+                e -> handlerCalls.incrementAndGet());
+
+        assertThat(handlerCalls.get()).isZero();
+        verify(ack).acknowledge();
+        String rsn = reason(captureDlt());
+        assertThat(rsn.startsWith(DlqReasons.SCHEMA_VIOLATION)).isTrue();
+        assertThat(rsn).contains("InventoryFailed", "v3", "failureCode");
+    }
+
+    @Test
+    void stage12_schemaRegistry_legacyExplicitNull_optionalField_processed() {
+        // legacy-сериализация (этапы 4-8): явный null в опциональном поле.
+        // Нормализация (null == «поля нет») — событие читается, не DLQ.
+        String value = envelopeJson("InventoryFailed", 1,
+                "{\"orderId\":\"44444444-4444-4444-4444-444444444444\","
+                        + "\"reason\":\"out of stock\",\"failureCode\":null}");
+        ConsumerRecord<String, String> r = record("InventoryFailed", value);
+        AtomicReference<com.example.mq.common.InventoryFailedEvent> seen = new AtomicReference<>();
+
+        pipelineWithSchemaRegistry().processVersioned(r, ack, "InventoryFailed",
+                com.example.mq.common.InventoryFailedEvent.class, null, null,
+                seen::set);
+
+        assertThat(seen.get()).isNotNull();
+        assertThat(seen.get().failureCode()).isNull();
+        verify(ack).acknowledge();
+        assertThat(metrics.dlqEvents(dlt)).isZero();
     }
 
     // ==================== Этап 9: correlationId + метрики ====================

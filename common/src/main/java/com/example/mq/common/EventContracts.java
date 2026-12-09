@@ -13,15 +13,19 @@ import java.util.Map;
  * <ul>
  *   <li><b>OrderCreated</b> — v1 (этап 5): orderId, customerId, amount;
  *       v2 (этап 8): + productId, quantity;
- *       <b>v3 (этап 8D): + channel (опционально)</b> — пример «добавили
- *       опциональное поле»: consumer v2-эпохи читает v3 как есть (неизвестные
- *       поля игнорируются, нового поля просто нет).</li>
+ *       v3 (этап 8D): + channel (опционально) — пример «добавили
+ *       опциональное поле»; v4 (этап 12): + discountCode (опционально) —
+ *       шаг уже под контролем JSON Schema (contract/schemas).</li>
  *   <li><b>PaymentCompleted</b> — v1 (этап 5): paymentId, orderId, amount;
  *       v2 (этап 8): + productId, quantity.</li>
  *   <li><b>InventoryReserved</b> — v1 (этап 4): orderId;
  *       v2 (этап 8): + productId, quantity.</li>
  *   <li><b>остальные типы</b> (OrderPaid, OrderCancelled, OrderFailed,
- *       PaymentRefunded, InventoryFailed) — v1.</li>
+ *       PaymentRefunded) — v1;</li>
+ *   <li><b>InventoryFailed</b> — v1 (legacy): orderId, reason (free-form);
+ *       v2 (этап 12): + failureCode (опционально, enum [OUT_OF_STOCK]) —
+ *       «добавили новое опциональное поле с enum»; v3 (этап 12): + значение
+ *       enum (BACKORDER) — «добавили новое значение enum».</li>
  *   <li><b>OrderConfirmed</b> — НОВЫЙ тип (этап 8D, v1): подтверждение заказа
  *       (saga завершена успешно). Пример «добавили новый eventType»: старые
  *       consumer'ы не знают тип — для них это UNKNOWN_EVENT_TYPE (DLQ у
@@ -72,7 +76,7 @@ public final class EventContracts {
     }
 
     public static final Contract ORDER_CREATED =
-            new Contract(KafkaConstants.EVENT_ORDER_CREATED, 1, 3, OrderCreatedEvent.class);
+            new Contract(KafkaConstants.EVENT_ORDER_CREATED, 1, 4, OrderCreatedEvent.class);
     public static final Contract ORDER_PAID =
             new Contract(KafkaConstants.EVENT_ORDER_PAID, 1, 1, OrderPaidEvent.class);
     public static final Contract ORDER_CANCELLED =
@@ -88,7 +92,7 @@ public final class EventContracts {
     public static final Contract INVENTORY_RESERVED =
             new Contract(KafkaConstants.EVENT_INVENTORY_RESERVED, 1, 2, InventoryReservedEvent.class);
     public static final Contract INVENTORY_FAILED =
-            new Contract(KafkaConstants.EVENT_INVENTORY_FAILED, 1, 1, InventoryFailedEvent.class);
+            new Contract(KafkaConstants.EVENT_INVENTORY_FAILED, 1, 3, InventoryFailedEvent.class);
 
     private static final Map<String, Contract> BY_TYPE = Map.ofEntries(
             Map.entry(ORDER_CREATED.eventType(), ORDER_CREATED),

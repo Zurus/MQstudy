@@ -451,10 +451,10 @@ class IdempotencyIntegrationTest {
     // ============================ ХЕЛПЕРЫ ============================
 
     private OrderCreatedEvent newOrderCreated(String orderId) {
-        // Этап 8D: 10-аргументный конструктор (+eventVersion, +channel);
-        // v2 — с товаром/количеством, без channel (опционально)
+        // Этап 12: 11-аргументный конструктор (+discountCode); v2 — с
+        // товаром/количеством, без channel/discountCode (опционально)
         return new OrderCreatedEvent(UUID.randomUUID(), 2, UUID.fromString(orderId),
-                "cust-idemp", new BigDecimal("100.00"), "product-1", 1, null,
+                "cust-idemp", new BigDecimal("100.00"), "product-1", 1, null, null,
                 Instant.now(), "corr-idemp");
     }
 

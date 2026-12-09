@@ -10,6 +10,8 @@ import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 
 /**
@@ -63,11 +65,25 @@ public class EventEnvelopeCodec {
     /** Lenient-копия: FAIL_ON_UNKNOWN_PROPERTIES off — старые/новые версии
      *  payload'а не ломают разбор (неизвестные поля игнорируются). */
     private final ObjectMapper lenient;
+    /**
+     * Этап 12: реестр JSON Schema. Если задан — encode() валидирует
+     * payload по схеме (типа, версии) и ОТКЛОНЯЕТ несовместимое событие
+     * ещё до публикации (producer-side reject). null — без валидации
+     * (Rabbit-сервисы, unit-тесты).
+     */
+    private final com.example.mq.common.contract.EventSchemaRegistry schemaRegistry;
 
     public EventEnvelopeCodec(ObjectMapper mapper) {
+        this(mapper, null);
+    }
+
+    /** Этап 12: с валидацией payload'а по JSON Schema при encode. */
+    public EventEnvelopeCodec(ObjectMapper mapper,
+                              com.example.mq.common.contract.EventSchemaRegistry schemaRegistry) {
         this.mapper = mapper;
         this.lenient = mapper.copy()
                 .disable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
+        this.schemaRegistry = schemaRegistry;
     }
 
     // ============================ ПРОДЮСЕР ============================
@@ -88,6 +104,14 @@ public class EventEnvelopeCodec {
         payloadNode.remove(FIELD_EVENT_VERSION);
         payloadNode.remove(FIELD_OCCURRED_AT);
         payloadNode.remove(FIELD_CORRELATION_ID);
+        // Этап 12: опциональное поле со значением null — отсутствует в JSON
+        // (не "поле": null). Так «опционально» совпадает с JSON Schema
+        // (поле либо нет, либо валидное), и legacy-сообщения c явными
+        // null'ами читаются так же (consumer нормализует null -> отсутствует).
+        List<String> nullFields = new ArrayList<>();
+        payloadNode.fields().forEachRemaining(
+                entry -> { if (entry.getValue().isNull()) { nullFields.add(entry.getKey()); } });
+        nullFields.forEach(payloadNode::remove);
         ObjectNode root = mapper.createObjectNode();
         root.put(FIELD_EVENT_TYPE, eventType);
         if (event instanceof HasEventMeta meta) {
@@ -105,6 +129,19 @@ public class EventEnvelopeCodec {
             }
         }
         root.set(FIELD_PAYLOAD, payloadNode);
+        // Этап 12: producer-side контракт — payload обязан проходить JSON
+        // Schema СВОЕЙ версии ДО публикации. Несовместимое событие
+        // (потеря обязательного поля, смена типа, значение вне enum)
+        // отклоняется здесь (InvalidEventException) и не попадает в топик.
+        if (schemaRegistry != null && event instanceof HasEventMeta meta
+                && meta.eventVersion() != null) {
+            var violations = schemaRegistry.validatePayload(
+                    eventType, meta.eventVersion(), payloadNode);
+            if (!violations.isEmpty()) {
+                throw new InvalidEventException("payload violates JSON schema for "
+                        + eventType + " v" + meta.eventVersion() + ": " + violations);
+            }
+        }
         return mapper.writeValueAsString(root);
     }
 

@@ -17,17 +17,22 @@ import java.util.UUID;
  * payment-service переносит эти поля в PaymentCompleted, по ним
  * inventory-service резервирует товар.
  *
- * <p>Версии схемы payload'а (этап 8D — event versioning):
+ * <p>Версии схемы payload'а (этап 8D — event versioning; с этапа 12
+ * управляются JSON Schema в {@code common/contract/schemas}):
  * <ul>
  *   <li><b>v1</b> (этапы 2-7): orderId, customerId, amount;</li>
  *   <li><b>v2</b> (этап 8): + productId, quantity;</li>
  *   <li><b>v3</b> (этап 8D): + <b>channel (ОПЦИОНАЛЬНО)</b> — пример
  *       backward-совместимого расширения: consumer v1/v2 читает v3 без
  *       изменений (у него просто нет поля channel, новых обязательных
- *       требований нет).</li>
+ *       требований нет);</li>
+ *   <li><b>v4</b> (этап 12): + <b>discountCode (ОПЦИОНАЛЬНО)</b> — ещё
+ *       один backward-совместимый шаг, уже под контролем JSON Schema
+ *       (схема OrderCreated-v4.json; добавление проверено на
+ *       совместимость в EventSchemaRegistry).</li>
  * </ul>
  * Правила: поля только ДОБАВЛЯТЬ (опциональными) и поднимать eventVersion;
- * удалять/переименовать/менять типы — нельзя (см. README «Этап 8D»).
+ * удалять/переименовать/менять типы — нельзя (см. README «Этап 12»).
  */
 public record OrderCreatedEvent(
         UUID eventId,
@@ -38,24 +43,34 @@ public record OrderCreatedEvent(
         String productId,
         Integer quantity,
         String channel,
+        String discountCode,
         Instant occurredAt,
         String correlationId) implements HasEventMeta {
 
-    /** Текущая версия схемы (этап 8D: v3 — добавлен опциональный channel). */
-    public static final int CURRENT_VERSION = 3;
+    /** Текущая версия схемы (этап 12: v4 — добавлен опциональный discountCode). */
+    public static final int CURRENT_VERSION = 4;
 
-    /** Этап 8D: канонический конструктор — с товаром, количеством и channel. */
+    /** Этап 12: канонический конструктор — с товаром, channel и discountCode. */
+    public static OrderCreatedEvent forOrder(UUID orderId, String customerId,
+                                             BigDecimal amount, String productId,
+                                             Integer quantity, String channel,
+                                             String discountCode, String correlationId) {
+        return new OrderCreatedEvent(UUID.randomUUID(), CURRENT_VERSION,
+                orderId, customerId, amount,
+                productId, quantity == null ? 1 : quantity, channel, discountCode,
+                Instant.now(), correlationId);
+    }
+
+    /** Этап 8D: с товаром, количеством и channel (v4, без discountCode — поле опционально). */
     public static OrderCreatedEvent forOrder(UUID orderId, String customerId,
                                              BigDecimal amount, String productId,
                                              Integer quantity, String channel,
                                              String correlationId) {
-        return new OrderCreatedEvent(UUID.randomUUID(), CURRENT_VERSION,
-                orderId, customerId, amount,
-                productId, quantity == null ? 1 : quantity, channel,
-                Instant.now(), correlationId);
+        return forOrder(orderId, customerId, amount, productId, quantity, channel,
+                null, correlationId);
     }
 
-    /** Этап 8: с товаром и количеством (v3, без channel — поле опционально). */
+    /** Этап 8: с товаром и количеством (v4, без channel/discountCode — поля опциональны). */
     public static OrderCreatedEvent forOrder(UUID orderId, String customerId,
                                              BigDecimal amount, String productId,
                                              Integer quantity, String correlationId) {
@@ -71,7 +86,7 @@ public record OrderCreatedEvent(
     public static OrderCreatedEvent forOrder(UUID orderId, String customerId,
                                              BigDecimal amount, String correlationId) {
         return new OrderCreatedEvent(UUID.randomUUID(), 1,
-                orderId, customerId, amount, null, null, null,
+                orderId, customerId, amount, null, null, null, null,
                 Instant.now(), correlationId);
     }
 }
