@@ -69,17 +69,32 @@ public class KafkaConfig {
         return new KafkaTemplate<>(producerFactory);
     }
 
-    /** Producer: acks=all — запись подтверждена ВСЕМИ влидерами/репликами партиции. */
+    /**
+     * Producer: acks=all — запись подтверждена ВСЕМИ влидерами/репликами.
+     *
+     * <p>Этап 13: idempotent producer (app.mq.producer.idempotent, по
+     * умолчанию true) — enable.idempotence: внутренние retry'ы продюсера
+     * (потерянный ack, переподключение) не создают дублей: брокер
+     * дедуплицирует повторы по (producerId, partition, sequence).
+     */
     @Bean
     public ProducerFactory<String, String> kafkaProducerFactory(
-            @Value("${spring.kafka.bootstrap-servers}") String bootstrapServers) {
+            @Value("${spring.kafka.bootstrap-servers}") String bootstrapServers,
+            MqProperties properties) {
         Map<String, Object> props = new HashMap<>();
         props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
         props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
         props.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
         props.put(ProducerConfig.ACKS_CONFIG, "all");
-        props.put(ProducerConfig.RETRIES_CONFIG, 5);
-        props.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, 10_000);
+        // Этап 13: retry'ы внутри delivery.timeout (при идемпотентности
+        // дубли повторов отбрасывает брокер, поэтому retries может быть
+        // большим; фактически ограничено delivery-timeout)
+        props.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG,
+                properties.getProducer().isIdempotent());
+        props.put(ProducerConfig.RETRIES_CONFIG,
+                properties.getProducer().getRetries());
+        props.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG,
+                properties.getProducer().getDeliveryTimeout().toMillis());
         return new DefaultKafkaProducerFactory<>(props);
     }
 
@@ -117,6 +132,11 @@ public class KafkaConfig {
                 properties.getConsumer().getKafka().getFetchMaxWaitMs());
         props.put(ConsumerConfig.MAX_PARTITION_FETCH_BYTES_CONFIG,
                 properties.getConsumer().getKafka().getMaxPartitionFetchBytes());
+        // Этап 13: read_committed — видеть только записи закоммиченных
+        // Kafka-транзакций (нужно вместе с transactional outbox;
+        // по умолчанию read_uncommitted)
+        props.put(ConsumerConfig.ISOLATION_LEVEL_CONFIG,
+                properties.getConsumer().getKafka().getIsolationLevel());
         return new DefaultKafkaConsumerFactory<>(props);
     }
 

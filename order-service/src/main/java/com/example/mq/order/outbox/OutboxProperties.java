@@ -15,6 +15,8 @@ import java.time.Duration;
  *     batch-size: 10        # сколько записей relay обрабатывает за итерацию
  *     max-retries: 5        # попыток публикации, после которых запись FAILED
  *     backoff-base: 1s      # задержка = base * 2^attempt -> 1s, 2s, 4s, ...
+ *     transactional: false  # этап 13: Kafka-транзакции (all-or-nothing на агрегат)
+ *     transaction-timeout: 30s
  * </pre>
  */
 @ConfigurationProperties(prefix = "app.outbox")
@@ -31,6 +33,24 @@ public class OutboxProperties {
 
     /** Базовая задержка; фактическая = base * 2^attempt (exponential backoff). */
     private Duration backoffBase = Duration.ofSeconds(1);
+
+    /**
+     * Этап 13 (transactional outbox + transactional producer): публиковать
+     * события в Kafka-транзакциях. true — relay публикует события одного
+     * агрегата (заказа) ОДНОЙ транзакцией: commit — все события видны,
+     * abort — ни одного (атомарная видимость для read_committed consumer'ов).
+     * false (по умолчанию) — прежний поштучный режим (at-least-once).
+     */
+    private boolean transactional = false;
+
+    /**
+     * Этап 13: таймаут Kafka-транзакции (KafkaTransactionTemplate). Должен
+     * быть меньше брокерского transaction.max.timeout.ms (дефолт 15 мин).
+     * Если транзакция «забыта» (приложение упало до commit/abort) — брокер
+     * сам её abortит по этому таймауту; записи станут невидимы для
+     * read_committed consumer'ов, relay опубликует события заново.
+     */
+    private Duration transactionTimeout = Duration.ofSeconds(30);
 
     public Duration getPollInterval() {
         return pollInterval;
@@ -62,6 +82,22 @@ public class OutboxProperties {
 
     public void setBackoffBase(Duration backoffBase) {
         this.backoffBase = backoffBase;
+    }
+
+    public boolean isTransactional() {
+        return transactional;
+    }
+
+    public void setTransactional(boolean transactional) {
+        this.transactional = transactional;
+    }
+
+    public Duration getTransactionTimeout() {
+        return transactionTimeout;
+    }
+
+    public void setTransactionTimeout(Duration transactionTimeout) {
+        this.transactionTimeout = transactionTimeout;
     }
 
     /** Задержка перед (attempt+1)-й попыткой, мс: base * 2^attempt. */

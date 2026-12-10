@@ -77,17 +77,25 @@ public class KafkaConfig {
         return new KafkaTemplate<>(producerFactory);
     }
 
-    /** Producer: acks=all — запись подтверждена ВСЕМИ влидерами/репликами партиции. */
+    /**
+     * Producer: acks=all — запись подтверждена ВСЕМИ влидерами/репликами.
+     * Этап 13: idempotent producer (enable.idempotence, app.mq.producer.*).
+     */
     @Bean
     public ProducerFactory<String, String> kafkaProducerFactory(
-            @Value("${spring.kafka.bootstrap-servers}") String bootstrapServers) {
+            @Value("${spring.kafka.bootstrap-servers}") String bootstrapServers,
+            MqProperties properties) {
         Map<String, Object> props = new HashMap<>();
         props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
         props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
         props.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
         props.put(ProducerConfig.ACKS_CONFIG, "all");
-        props.put(ProducerConfig.RETRIES_CONFIG, 5);
-        props.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, 10_000);
+        props.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG,
+                properties.getProducer().isIdempotent());
+        props.put(ProducerConfig.RETRIES_CONFIG,
+                properties.getProducer().getRetries());
+        props.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG,
+                properties.getProducer().getDeliveryTimeout().toMillis());
         // listener'ы блокируют на send/ack (acks=all); без явного max.block.ms
         // KafkaException летел бы почти сразу при недоступном брокере.
         props.put(ProducerConfig.MAX_BLOCK_MS_CONFIG, 5000);
@@ -96,7 +104,8 @@ public class KafkaConfig {
 
     @Bean
     public ConsumerFactory<String, String> kafkaConsumerFactory(
-            @Value("${spring.kafka.bootstrap-servers}") String bootstrapServers) {
+            @Value("${spring.kafka.bootstrap-servers}") String bootstrapServers,
+            MqProperties properties) {
         Map<String, Object> props = new HashMap<>();
         props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
         // group id задаётся в @KafkaListener (groupId=INVENTORY_CONSUMER_GROUP)
@@ -110,6 +119,10 @@ public class KafkaConfig {
         // Retry-цикл listener'а спит до ~7s — не даём container решить,
         // что consumer «завис» и запустить rebalance (дефолт 300s не хватает)
         props.put(ConsumerConfig.MAX_POLL_INTERVAL_MS_CONFIG, 600_000);
+        // Этап 13: read_committed — только записи закоммиченных Kafka-транзакций
+        // (вместе с transactional outbox; дефолт read_uncommitted)
+        props.put(ConsumerConfig.ISOLATION_LEVEL_CONFIG,
+                properties.getConsumer().getKafka().getIsolationLevel());
         return new DefaultKafkaConsumerFactory<>(props);
     }
 

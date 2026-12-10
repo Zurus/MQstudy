@@ -39,6 +39,8 @@ import org.springframework.kafka.core.KafkaAdmin;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.core.ProducerFactory;
 import org.springframework.kafka.listener.ContainerProperties;
+import org.springframework.kafka.transaction.KafkaTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -133,26 +135,83 @@ public class KafkaConfig {
         return new KafkaTemplate<>(producerFactory);
     }
 
-    /** Producer: acks=all — запись подтверждена всеми влидерами/репликами. */
+    /**
+     * Producer: acks=all — запись подтверждена всеми влидерами/репликами.
+     *
+     * <p>Этап 13: idempotent producer (app.mq.producer.idempotent, по
+     * умолчанию true) — enable.idempotence: внутренние retry'ы продюсера
+     * (потерянный ack, переподключение) не создают дублей: брокер
+     * дедуплицирует повторы по (producerId, partition, sequence).
+     * Для идемпотентности принудительно: acks=all и
+     * max.in.flight.requests.per.connection ≤ 5 (дефолт — ок).
+     */
     @Bean
     public ProducerFactory<String, String> kafkaProducerFactory(
-            @Value("${spring.kafka.bootstrap-servers}") String bootstrapServers) {
+            @Value("${spring.kafka.bootstrap-servers}") String bootstrapServers,
+            MqProperties properties) {
         Map<String, Object> props = new HashMap<>();
         props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
         props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
         props.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
         props.put(ProducerConfig.ACKS_CONFIG, "all");
-        props.put(ProducerConfig.RETRIES_CONFIG, 5);
-        props.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, 10_000);
+        // Этап 13: retry'ы внутри delivery.timeout (при идемпотентности
+        // дубли повторов отбрасывает брокер, поэтому retries может быть
+        // большим; фактически ограничено delivery-timeout)
+        props.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG,
+                properties.getProducer().isIdempotent());
+        props.put(ProducerConfig.RETRIES_CONFIG,
+                properties.getProducer().getRetries());
+        props.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG,
+                properties.getProducer().getDeliveryTimeout().toMillis());
         // Этап 7: relay блокирует на send/ack; без явного max.block.ms
         // KafkaException летел бы почти сразу при недоступном брокере.
         props.put(ProducerConfig.MAX_BLOCK_MS_CONFIG, 5000);
-        return new DefaultKafkaProducerFactory<>(props);
+        DefaultKafkaProducerFactory<String, String> factory =
+                new DefaultKafkaProducerFactory<>(props);
+        // Этап 13: без transactional.id-префикса фабрика НЕ transaction-capable
+        // (transactionCapable() == transactionIdPrefix != null), и
+        // KafkaTransactionManager её не принимает. Префикс задаётся на фабрике
+        // — менеджер подхватит его сам; суффикс (уникальная часть id) на
+        // каждую транзакцию добавит фабрика (DefaultTransactionIdSuffixStrategy).
+        factory.setTransactionIdPrefix("order-outbox-");
+        return factory;
+    }
+
+    /**
+     * Этап 13: transactional outbox — менеджер Kafka-транзакций.
+     *
+     * <p>transactional.id генерируется на КАЖДУЮ транзакцию заново
+     * (префикс + случайный суффикс, {@code setTransactionIdPrefix}): «зависшая»
+     * транзакция упавшего инстанса не fence'ит новые (broker сам abort'ит её
+     * по transaction.timeout.ms). Стабильный id на инстанс нужен для fencing
+     * конкурентных продюсеров — у нас relay единственный писатель outbox
+     * (один инстанс), так что не требуется.
+     */
+    @Bean
+    public KafkaTransactionManager<String, String> kafkaTransactionManager(
+            ProducerFactory<String, String> producerFactory) {
+        return new KafkaTransactionManager<>(producerFactory);
+    }
+
+    /**
+     * Этап 13: шаблон транзакции для OutboxRelay (Spring-транзакция поверх
+     * KafkaTransactionManager; таймаут из app.outbox.transaction-timeout).
+     */
+    @Bean
+    public TransactionTemplate kafkaTransactionTemplate(
+            KafkaTransactionManager<String, String> transactionManager,
+            OutboxProperties outboxProperties) {
+        TransactionTemplate template = new TransactionTemplate(transactionManager);
+        // таймаут транзакции, секунды (Spring API) — ограничивает, сколько
+        // broker готов ждать commit; если транзакция «зависнет» — abort
+        template.setTimeout((int) outboxProperties.getTransactionTimeout().toSeconds());
+        return template;
     }
 
     @Bean
     public ConsumerFactory<String, String> kafkaConsumerFactory(
-            @Value("${spring.kafka.bootstrap-servers}") String bootstrapServers) {
+            @Value("${spring.kafka.bootstrap-servers}") String bootstrapServers,
+            MqProperties properties) {
         Map<String, Object> props = new HashMap<>();
         props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
         // group id задаётся в @KafkaListener (groupId=ORDERS_CONSUMER_GROUP)
@@ -162,6 +221,11 @@ public class KafkaConfig {
         props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
         // если закоммиченного offset ещё нет — читать с самого начала
         props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
+        // Этап 13: read_committed — видеть только записи закоммиченных
+        // Kafka-транзакций (нужно вместе с transactional outbox;
+        // по умолчанию read_uncommitted)
+        props.put(ConsumerConfig.ISOLATION_LEVEL_CONFIG,
+                properties.getConsumer().getKafka().getIsolationLevel());
         // listener-цикл retry спит до ~7s — не даём container запустить
         // rebalance из-за «зависшего» consumer'а
         props.put(ConsumerConfig.MAX_POLL_INTERVAL_MS_CONFIG, 600_000);

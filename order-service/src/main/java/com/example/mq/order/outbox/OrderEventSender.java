@@ -5,6 +5,7 @@ import com.example.mq.common.OrderConfirmedEvent;
 import com.example.mq.common.OrderCreatedEvent;
 import com.example.mq.common.OrderFailedEvent;
 import com.example.mq.common.OrderPaidEvent;
+import org.apache.kafka.clients.producer.ProducerRecord;
 
 /**
  * Этап 7 (transactional outbox): порт «опубликовать событие в брокере».
@@ -36,4 +37,20 @@ public interface OrderEventSender {
 
     /** Этап 8D: новый тип события (OrderConfirmed, v1). */
     void send(OrderConfirmedEvent event);
+
+    /**
+     * Этап 13 (transactional outbox): СОБРАТЬ Kafka-запись для события,
+     * не отправляя её. Нужен transactional-пути relay: записи одной
+     * группы (агрегата) отправляются внутри ОДНОЙ Kafka-транзакции
+     * (executeInTransaction + commit/abort), а не блокирующими
+     * {@code send().get()} по одной.
+     *
+     * @throws com.example.mq.common.errors.EventPublishException
+     *         событие нельзя сериализовать (relay пометит запись FAILED —
+     *         ретраями это не чинится).
+     */
+    default ProducerRecord<String, String> toRecord(Object event) {
+        throw new UnsupportedOperationException("toRecord не поддерживается: "
+                + getClass().getName());
+    }
 }

@@ -26,6 +26,8 @@
         <module>notification-service</module>
         <module>audit-service</module>
         <module>order-service</module>
+        <!-- Этап 13: лаборатория delivery semantics (at-most/at-least/effectively/eos) -->
+        <module>exactly-once-lab</module>
     </modules>
 
     <properties>

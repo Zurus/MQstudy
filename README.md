@@ -21,6 +21,7 @@ partitions/keys/consumer groups, идемпотентность, saga, набл�
 | **10** | **Финальный учебный инцидент: большой поток → замедление payment-service → рост Kafka lag → падение инстанса + rebalance → повторные доставки → poison message → DLT → восстановление. Деньги не теряются, дублей платежей нет, поток не блокируется; post-mortem и runbook** | ✅ |
 | **11** | **Финализация: аудит и доработка кода/тестов/документации, Docker Compose, финальная проверка (полная сборка, полный список тестов, архитектура, концепты)** | ✅ **завершён** |
 | **12** | **Контракты событий: JSON Schema + локальный Schema Registry (аналог Confluent Schema Registry), валидация на producer'е и consumer'е, backward-совместимая эволюция (опциональное поле, новое значение enum, новая версия), несовместимые изменения — reject/DLT, контрактные тесты** | ✅ **завершён** |
+| **13** | **Exactly-once semantics и идемпотентный producer: idempotent producer (retry + дедупликация на брокере), transactional outbox (события агрегата — одна Kafka-транзакция), read_committed consumer, лаборатория delivery semantics (at-most-once / at-least-once / effectively-once / EOS in Kafka Streams), почему exactly-once не отменяет бизнес-идемпотентность** | ✅ **завершён** |
 
 Каждый этап — git-тег `stage-N`, независимо запускаемый, с зелёными тестами.
 
@@ -4307,3 +4308,278 @@ curl -X POST "http://localhost:8082/internal/simulator/inventory/out-of-stock/$(
 # 4. producer с изменённым типом поля → IncompatibleSchemaException ДО
 #    публикации (в лог сервиса, в брокер событие не уходит).
 ```
+
+## Этап 13: exactly-once semantics и идемпотентный producer
+
+Этап 7 дал нам **outbox + at-least-once доставку**: событие не теряется,
+но дубли возможны (окно «Kafka commit успешен, но пометка PROCESSED ещё
+не закоммичена»), а дубли гасит **бизнес-идемпотентность consumer'а по
+`eventId`** (этап 6). Этап 13 поднимает уровень гарантий по вертикали —
+от producer'а до транзакционной видимости — и отдельно показывает,
+**где именно** каждая гарантия заканчивается:
+
+```
+producer:  retry ──> idempotent producer ──> transactional producer
+broker:    дедупликация (pid,seq) ──> атомарный commit группы записей
+consumer:  read_uncommitted ──> read_committed (+ business idempotency)
+```
+
+### 13.1 Delivery semantics: четыре уровня (что гарантирует каждый)
+
+| Уровень | Что может случиться | Где достигается |
+|---|---|---|
+| **at-most-once** | запись может **потеряться** (сбой между commit'ом и обработкой); дублей нет | `auto.commit` + commit **до** обработки / `isolation.level=read_uncommitted` + «commit в лоб» |
+| **at-least-once** | запись **не теряется**, но может прийти **повторно** | commit **после** обработки (ручной `commitSync`), retry'ы, outbox (этап 7) |
+| **effectively-once** | доставка — at-least-once, но **бизнес-эффект ровно один** | at-least-once + **идемпотентная обработка** (маркер `eventId`, этап 6) |
+| **exactly-once (EOS)** | атомарность **внутри закрытого контура**: input → transform → output (Kafka Streams), «всё или ничего» | transactional producer + `read_committed` + Streams EOS v2 |
+
+Ключевое различие, которое обычно путают:
+* **at-least-once vs at-most-once** — про **потери против дублей**
+  (позицию offset-а относительно бизнес-операции);
+* **effectively-once** — про **бизнес-эффект**: дубль доставки допустим,
+  дубль эффекта — нет;
+* **exactly-once (Kafka EOS v2)** — не «каждое сообщение обработано
+  ровно один раз вообще во Вселенной», а **транзакционная атомарность
+  между темами**: либо все записи транзакции видимы (для
+  `read_committed`), либо ни одной. Сбой внутри — abort всей транзакции,
+  consumer'ы ничего не видели и не обрабатывали.
+
+### 13.2 Producer: retry и idempotent producer
+
+**Проблема обычного retry.** Producer отправил запись, но **не получил
+подтверждения** (таймаут, сбой leader'а, сеть). Повторяет отправку.
+Брокер на самом деле записал оригинал → **дубль в топике** — даже при
+`acks=all`. Сбой «между публикацией и подтверждением» — самый классический
+источник дублей.
+
+**Idempotent producer** (`enable.idempotence=true`, включён в проекте по
+умолчанию — `app.mq.producer.*` в `MqProperties.Producer`):
+* producer получает у брокера **`producerId` (PID)**;
+* для каждой партиции ведётся **последовательный счётчик (sequence)**;
+* брокер дедуплицирует повторные записи с `(PID, partition, sequence)`,
+  уже встреченной ранее: повторная отправка того же события **не создаёт
+  дубля**;
+* работает **в связке с `acks=all` и ordering** — idempotent producer
+  не повторяет запись, пока не завершена предыдущая (порядок в пределах
+  партиции сохраняется).
+
+Ограничение: дедупликация действует, пока **жив тот же PID**
+(по умолчанию до 7 дней, `transactional.id.timeout.ms`). Рестарт
+producer'а без `transactional.id` — новый PID — дедупликация по нему
+не действует. Отсюда следующий уровень.
+
+### 13.3 Transactional producer + transactional outbox
+
+**Transactional producer** — idempotent producer + **транзакции**:
+* `beginTransaction()` → серия `send()` → `commitTransaction()`:
+  все записи видны consumer'ам **атомарно** (коммит одной группы);
+* `abortTransaction()` — **ни одна** запись группы не становится
+  видимой `read_committed` consumer'ам;
+* `transactional.id` (у нас `order-outbox-<pid>` через
+  `setTransactionIdPrefix`) — **стабильный PID**: после рестарта
+  producer'а транзакции того же `transactional.id` «додёргиваются»
+  (fencing старых PID, continuation после рестарта);
+* **в одну транзакцию** можно включить и **commit offset'ов consumer'а**
+  (`sendOffsetsToTransaction`) — основа EOS в Streams.
+
+**Transaction outbox в этом проекте** (`app.outbox.transactional=true`):
+relay из этапа 7 публикует события уже **по транзакциям на уровне
+агрегата**:
+* события **одного `aggregateId`** (например, `OrderCreated` +
+  `OrderCancelled` одного заказа) отправляются **одной Kafka-транзакцией**
+  и закоммичиваются одним commit'ом;
+* события **разных агрегатов** — в разных транзакциях (один зависший
+  агрегат не держит чужие события);
+* сбой внутри транзакции (учебный fault point `mid-transaction` в
+  `OutboxFaultSimulator`) — **abort всей группы**: ни одно событие
+  агрегата не видно, relay повторяет **всю группу** целиком (все или
+  ноль — атомарность);
+* **важно**: transactional outbox **не делает доставку exactly-once**.
+  Окно «Kafka commit успешен, но `markProcessed` ещё не закоммичен»
+  остаётся (это уже DB-транзакция другого ресурса) — повторная
+  публикация группы при рестарте возможна, и дубли, как и в этапе 7,
+  гасит **бизнес-идемпотентность consumer'а**. Transactional outbox
+  добавляет **атомарность видимости** (все события агрегата или ни
+  одного), а не «ровно одну доставку».
+
+### 13.4 Consumer: `read_committed` vs `read_uncommitted`
+
+`isolation.level` (в проекте — `app.mq.consumer.kafka.isolation-level`,
+по умолчанию `read_uncommitted`):
+* **`read_uncommitted`** (default): consumer видит **все** записи,
+  включая те, что уже записаны, но **ещё не закоммичены**
+  (transaciton в процессе). Если транзакция abort'нется — consumer уже
+  мог увидеть и обработать эти записи!
+* **`read_committed`**: consumer видит только **закоммиченные**
+  транзакции и **не-транзакционные** записи; aborted-записи
+  проматываются и **никогда не читаются**.
+
+Для transactional outbox consumer'ы **обязаны** работать на
+`read_committed`: только тогда abort группы (сбой `mid-transaction`)
+останется для них невидимым. В integration-тесте
+(`TransactionalOutboxIntegrationTest`, требует Docker) показано на
+реальном payment-service: после abort **ни одно** событие агрегата не
+видно; после retry группы — ровно по одному.
+
+### 13.5 Почему exactly-once НЕ отменяет бизнес-идемпотентность
+
+Типичная ошибка: «включил EOS — можно убирать маркеры eventId из
+consumer'ов». Нельзя. Причины:
+
+1. **EOS — не «одна доставка», а атомарность контура.** Kafka EOS
+   гарантирует: *если* событие было закоммичено *внутри транзакции
+   контура input→output — consumer увидит его ровно один раз. Но
+   «обработал бизнес-эффект ровно один раз» — это другое утверждение.
+2. **Границы EOS.** EOS покрывает **только путь Kafka→Kafka внутри
+   Streams-приложения** (input topics → topology → output topics).
+   Наш payment-service — **внешний** consumer'ы: DB-запись, вызов
+   платёжного шлюза, отправка уведомления. Сбой **между** commit'ом
+   бизнес-транзакции и `sendOffsetsToTransaction` (окно crash'а)
+   EOS не закрывает: после восстановленияStreams **перечитает** эти
+   записи (abort task-транзакции), и **бизнес-эффект уже был** —
+   без маркера eventId это **второй платёж**.
+3. **Контур не обязателен к закрыванию.** Если какой-то consumer
+   (например, notification-service) **не входит** в транзакционный
+   контур (обычный `@KafkaListener`), ему доставка at-least-once, и
+   только его **собственная** идемпотентность защищает от дублей.
+4. **Рестарты и rebalance.** Даже в идеальном EOS-конуре: task
+   abort → восстановление с последнего commit'а → **повторная
+   переработка** записей. Трансформация в топологии идемпотентна
+   (чистая функция), но **side-effect'ы** (вызов API, запись в БД) —
+   нет.
+5. **Два ресурса.** Бизнес-операция (PostgreSQL) и commit offset
+   (Kafka) — **два разных ресурса**: двухфазный commit между ними
+   невозможен/нецелесообразен. Оставшееся окно закрывается
+   идемпотентностью: повторный эффект «погашается» маркером
+   (`payment.event_id UNIQUE`, `processed_events.event_id UNIQUE`).
+
+Вывод (неизменное правило проекта, продолжение этапов 6/8):
+**delivery-гарантии уменьшают ЧАСТОТУ дублей, но не отменяют
+идемпотентность обработки**. Маркер `eventId` — последний рубеж, он
+остаётся в каждом consumer'е независимо от того, включён ли EOS.
+
+
+### 13.6 Лабория `exactly-once-lab`: crash-сценарии на реальном Kafka
+
+Отдельный учебный модуль `exactly-once-lab` (запускается standalone:
+`docker compose --profile kafka up kafka` + `mvn -pl exactly-once-lab
+spring-boot:run`) прогоняет **один и тот же сценарий** — 60 записей,
+«краш» после 40-й, «рестарт» consumer'а — на четырёх режимах.
+Результат (в логах `LabRunner`, детерминирован):
+
+| Режим | Что делает consumer | lost | дубли | бизнес-эффекты |
+|---|---|---|---|---|
+| **AT_MOST_ONCE** | commit **до** обработки | **1** (40-я запись) | 0 | 59 |
+| **AT_LEAST_ONCE** | обработка **до** commit'а | 0 | 1 | **61** (дубль обработан повторно!) |
+| **EFFECTIVELY_ONCE** | обработка до commit'а + маркер eventId | 0 | 1 | **60** (дубль погашен) |
+| **EOS (Kafka Streams)** | «краш» в processor'е → **abort task-транзакции** → восстановление с последнего commit'а | 0 | 0 | ровно **60** уникальных записей в output (`read_committed`); часть записей **переработана заново** (abort → retry) |
+
+Ключевые наблюдения:
+* **at-least-once без идемпотентности = 61 эффект на 60 событий** —
+  именно то, что защищает маркер eventId в реальных consumer'ах;
+* **effectively-once — это at-least-once + идемпотентность**, а не
+  отдельная «магия брокера»;
+* **EOS в Streams**: «краш» внутри обработки abort'ит транзакцию — в
+  output (читается `read_committed`) появляются **ровно 60 уникальных**
+  записей, ни потерь, ни дублей; счётчик обработанных **входами**
+  больше 60 — абортнутый хвост **переработан заново**. «Ровно один раз»
+  достигается не «без повторов», а «повтор + атомарный abort хвоста».
+
+### 13.7 Что изменилось в сервисной части
+
+* `common` — `MqProperties.Producer` (`idempotent=true`, `retries=100`,
+  `delivery.timeout.ms=10s`) и
+  `MqProperties.Consumer.Kafka.isolationLevel` (default
+  `read_uncommitted`, для transactional outbox — `read_committed`);
+* **order-service**:
+  * `KafkaConfig` — idempotent producer (acks=all +
+    `enable.idempotence`), `DefaultKafkaProducerFactory` с
+    `transactionIdPrefix=order-outbox-` (transaction-capable),
+    `KafkaTransactionManager` + Spring `TransactionTemplate`
+    (`kafkaTransactionTemplate`, timeout из
+    `app.outbox.transaction-timeout`);
+  * `OutboxRelay` — режим `app.outbox.transactional=true`: батч
+    группируется по `aggregateId`, каждая группа — **одна Kafka-
+    транзакция**; unreadable payload помечается `FAILED` до начала
+    транзакции; сбой внутри — retry всей группы;
+  * `OutboxFaultSimulator` — новый fault point **`mid-transaction`**
+    (сбой внутри Kafka-транзакции → abort группы);
+  * `OrderEventSender.toRecord` — общая сериализация для blocking
+    publish и transactional relay;
+* **payment-service / inventory-service**: idempotent producer +
+  настраиваемый `isolation.level`; payment — fault point
+  **`after-publish`** (краш после бизнес-коммита и публикации
+  `PaymentCompleted`, до commit'а offset — классическое at-least-once
+  окно);
+* тесты:
+  * unit — `OutboxRelayTest` (3 сценария transactional: одна транзакция
+    на агрегат, mid-transaction → abort + retry группы, два агрегата →
+    две транзакции);
+  * **`TransactionalOutboxIntegrationTest`** (Docker, Testcontainers):
+    transactional outbox + реальный payment-service на `read_committed`:
+    (1) два события агрегата — одна транзакция, атомарная видимость,
+    по одному каждому; (2) `mid-transaction` → abort: **ничего не
+    видно**, после retry группы — ровно по одному; (3)
+    `after-publish` → републикация: дубль **погашен** payment-маркером
+    (`paymentCount == 1`);
+  * **`ExactlyOnceLabIntegrationTest`** (Docker): четыре crash-сценария
+    на реальном Kafka (таблица 13.6).
+
+### 13.8 Как проверить
+
+```bash
+# 1) unit-тесты (без Docker):
+mvn test
+
+# 2) лаборатория delivery semantics (нужен Kafka, без сервисов):
+docker compose up -d kafka
+mvn -pl exactly-once-lab spring-boot:run
+# в логах: 4 блока «=== <РЕЖИМ> ===» с итогами:
+#   AT_MOST_ONCE:     lost=1 duplicates=0 effects=59
+#   AT_LEAST_ONCE:    lost=0 duplicates=1 effects=61
+#   EFFECTIVELY_ONCE: lost=0 duplicates=1 effects=60
+#   EOS (Streams):    output=60 unique=60 reprocessed>=1 (abort -> retry)
+
+# 3) transactional outbox end-to-end (Docker, профиль kafka):
+# app.outbox.transactional=true
+# app.mq.consumer.kafka.isolation-level=read_committed
+# a) два события агрегата (create -> cancel сразу) — одна транзакция:
+#    payment видит OrderCreated и OrderCancelled атомарно,
+#    по одному (assert: paymentCount == 1);
+# b) сбой внутри транзакции (POST /internal/outbox/fault/mid-transaction):
+#    read_committed consumer НЕ видит ни одного события группы,
+#    после retry — ровно по одному;
+# c) сбой после commit'а (POST /internal/outbox/fault/after-publish):
+#    группа републикуется — дубль погашен бизнес-идемпотентностью
+#    (paymentCount == 1, заказ REFUNDED).
+
+# 4) integration-тесты (Docker):
+mvn verify   # TransactionalOutboxIntegrationTest, ExactlyOnceLabIntegrationTest
+```
+
+### 13.9 Итог этапа: пирамида гарантий
+
+```
+            ┌───────────────────────────────────────────────────┐
+            │ 5. БИЗНЕС-ИДЕМПОТЕНТНОСТЬ (маркер eventId)       │  <- НЕ убирается никогда
+            ├───────────────────────────────────────────────────┤
+            │ 4. EOS (Kafka Streams): атомарность input→output  │  <- только внутри контура
+            ├───────────────────────────────────────────────────┤
+            │ 3. read_committed: aborted-записи невидимы        │  <- только для транзакций
+            ├───────────────────────────────────────────────────┤
+            │ 2. Transactional producer: commit/abort группы    │  <- атомарная видимость
+            ├───────────────────────────────────────────────────┤
+            │ 1. Idempotent producer: дедупликация (PID, seq)   │  <- один PID, ~7 дней
+            ├───────────────────────────────────────────────────┤
+            │ 0. retry + outbox: at-least-once, без потерь      │  <- база (этап 7)
+            └───────────────────────────────────────────────────┘
+```
+
+Каждый уровень **сужает класс сбоев**, а не отменяет уровень ниже:
+idempotent producer убивает дубли «повтора после таймаута», но не
+повтор после рестарта с новым PID; транзакции добавляют атомарность,
+но не «одна доставка»; `read_committed` скрывает aborted-хвосты, но не
+окно crash'а между business-commit и offset-commit. Поэтому маркер
+`eventId` в consumer'е остаётся **последним и обязательным** уровнем —
+exactly-once уменьшает частоту дублей, идемпотентность — закрывает
+последнее окно.

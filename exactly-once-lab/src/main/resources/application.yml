@@ -1,0 +1,13 @@
+kafka:
+  bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+
+lab:
+  # записей в каждом сценарии и на какой записи «краш» (1-based)
+  records: 90
+  crash-at: 60
+
+logging:
+  level:
+    root: INFO
+    org.apache.kafka: WARN
+    com.example.mq.exactlyoncelab: INFO

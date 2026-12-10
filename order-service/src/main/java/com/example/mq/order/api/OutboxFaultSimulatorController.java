@@ -26,6 +26,10 @@ import java.util.Locale;
  *   <li>{@code POST /internal/outbox/fault/after-publish} — сбой в relay
  *       между публикацией и пометкой PROCESSED (one-shot): репликация
  *       события в топик, дубль гасит идемпотентность consumer'а;</li>
+ *   <li>этап 13: {@code POST /internal/outbox/fault/mid-transaction} — сбой
+ *       ВНУТРИ Kafka-транзакции (transactional outbox, группа из 2+ записей
+ *       одного агрегата): транзакция abort'ится — НИ ОДНА запись группы не
+ *       видна read_committed consumer'ам, relay повторяет всю группу;</li>
  *   <li>{@code POST/DELETE /internal/outbox/relay/pause} — «крах relay
  *       после commit»: события копятся в outbox, после resume
  *       публикуются (без потерь);</li>
@@ -83,7 +87,7 @@ public class OutboxFaultSimulatorController {
                     point.toUpperCase(Locale.ROOT).replace('-', '_'));
         } catch (IllegalArgumentException e) {
             throw new NotFoundException("Unknown fault point: " + point
-                    + " (expected: after-order-save, after-publish)");
+                    + " (expected: after-order-save, after-publish, mid-transaction)");
         }
     }
 }

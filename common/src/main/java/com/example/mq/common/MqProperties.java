@@ -33,6 +33,12 @@ public class MqProperties {
     /** Этап 8E: интервал периодической выборки метрик (lag, глубина очереди). */
     private final Metrics metrics = new Metrics();
 
+    /** Этап 13: Kafka-продюсер (идемпотентность, retry, delivery timeout). */
+    private final Producer producer = new Producer();
+
+    public MqProperties() {
+    }
+
     public Duration getConfirmTimeout() {
         return confirmTimeout;
     }
@@ -55,6 +61,62 @@ public class MqProperties {
 
     public Metrics getMetrics() {
         return metrics;
+    }
+
+    public Producer getProducer() {
+        return producer;
+    }
+
+    public static class Producer {
+
+        /**
+         * Этап 13: idempotent producer — включена ли идемпотентность
+         * (ProducerConfig.enable.idempotence). По умолчанию ВКЛЮЧЕНА:
+         * внутренние retry'ы продюсера после потерянного ack'а не создают
+         * дублей — брокер дедуплицирует повторы по
+         * (producerId, partition, sequence) внутри своего окна дедупликации.
+         */
+        private boolean idempotent = true;
+
+        /**
+         * Сколько раз продюсер повторяет отправку записи при ошибках
+         * (ProducerConfig.retries). При идемпотентности дубли повторов
+         * безопасно отбрасывает брокер, поэтому значение может быть большим;
+         * фактическое окно ограничено deliveryTimeout.
+         */
+        private int retries = 100;
+
+        /**
+         * Сколько всего продюсер готов ждать доставку одной записи
+         * (ProducerConfig.delivery.timeout.ms): первые retry + время
+         * переподключения к брокеру. После истечения — ошибка, событие
+         * остаётся в outbox и доедет через relay.
+         */
+        private Duration deliveryTimeout = Duration.ofSeconds(10);
+
+        public boolean isIdempotent() {
+            return idempotent;
+        }
+
+        public void setIdempotent(boolean idempotent) {
+            this.idempotent = idempotent;
+        }
+
+        public int getRetries() {
+            return retries;
+        }
+
+        public void setRetries(int retries) {
+            this.retries = retries;
+        }
+
+        public Duration getDeliveryTimeout() {
+            return deliveryTimeout;
+        }
+
+        public void setDeliveryTimeout(Duration deliveryTimeout) {
+            this.deliveryTimeout = deliveryTimeout;
+        }
     }
 
     public static class Retry {
@@ -206,6 +268,17 @@ public class MqProperties {
             /** Максимум байтов на ПАРТИЦИЮ в одном fetch (дефолт 1MiB). */
             private int maxPartitionFetchBytes = 1024 * 1024;
 
+            /**
+             * Этап 13: ConsumerConfig.isolation.level. "read_uncommitted"
+             * (по умолчанию) видит все записи, включая записи абортнутых
+             * транзакций; "read_committed" — только записи закоммиченных
+             * транзакций. read_committed нужен consumer'ам, которые читают
+             * топики, куда пишет transactional outbox (этап 13): тогда события
+             * одной «транзакции» (одного агрегата) становятся видимыми
+             * атомарно, а записи абортнутых транзакций — невидимыми.
+             */
+            private String isolationLevel = "read_uncommitted";
+
             public int getConcurrency() {
                 return concurrency;
             }
@@ -244,6 +317,14 @@ public class MqProperties {
 
             public void setMaxPartitionFetchBytes(int maxPartitionFetchBytes) {
                 this.maxPartitionFetchBytes = maxPartitionFetchBytes;
+            }
+
+            public String getIsolationLevel() {
+                return isolationLevel;
+            }
+
+            public void setIsolationLevel(String isolationLevel) {
+                this.isolationLevel = isolationLevel;
             }
         }
     }

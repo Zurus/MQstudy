@@ -10,6 +10,7 @@ import com.example.mq.common.dlq.EventValidation;
 import com.example.mq.common.dlq.KafkaConsumerPipeline;
 import com.example.mq.payment.domain.Payment;
 import com.example.mq.payment.service.PaymentService;
+import com.example.mq.payment.simulator.ConsumerFaultSimulator;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.slf4j.Logger;
@@ -42,6 +43,9 @@ import java.nio.charset.StandardCharsets;
  * <p>Manual offset: ack ТОЛЬКО после успешной обработки (платёж/возврат в
  * БД + событие опубликовано И подтверждено Kafka). Crash до ack — redelivery
  * (at-least-once), идемпотентность по eventId гасит дубли (этап 6/8B).
+ *
+ * <p>Этап 13: учебный сбой {@code AFTER_PUBLISH} (ConsumerFaultSimulator) —
+ * краш после бизнес-коммита и публикации PaymentCompleted, до коммита offset.
  */
 @Component
 @ConditionalOnProperty(prefix = "app.kafka", name = "enabled", havingValue = "true")
@@ -53,15 +57,19 @@ public class KafkaOrdersEventsListener {
     private final KafkaPaymentEventPublisher kafkaPaymentEvents;
     private final KafkaConsumerPipeline pipeline;
     private final ObjectMapper objectMapper;
+    /** Этап 13: учебные сбои вокруг обработки (AFTER_PUBLISH). */
+    private final ConsumerFaultSimulator faultSimulator;
 
     public KafkaOrdersEventsListener(PaymentService paymentService,
                                      KafkaPaymentEventPublisher kafkaPaymentEvents,
                                      KafkaConsumerPipeline pipeline,
-                                     ObjectMapper objectMapper) {
+                                     ObjectMapper objectMapper,
+                                     ConsumerFaultSimulator faultSimulator) {
         this.paymentService = paymentService;
         this.kafkaPaymentEvents = kafkaPaymentEvents;
         this.pipeline = pipeline;
         this.objectMapper = objectMapper;
+        this.faultSimulator = faultSimulator;
     }
 
     /**
@@ -105,6 +113,12 @@ public class KafkaOrdersEventsListener {
                                             completed.getAmount(),
                                             event.productId(), event.quantity(),
                                             event.correlationId()));
+                            // Этап 13: учебное окно «после бизнес-коммита
+                            // и публикации, до коммита offset»: сбой здесь
+                            // = redelivery OrderCreated; маркер eventId
+                            // гасит дубль (платёж/маркер/PaymentCompleted —
+                            // по одному).
+                            faultSimulator.trip(ConsumerFaultSimulator.FaultPoint.AFTER_PUBLISH);
                         }
                         log.info("Processed OrderCreated (offset committed): eventId={}, "
                                 + "orderId={}, correlationId={}",

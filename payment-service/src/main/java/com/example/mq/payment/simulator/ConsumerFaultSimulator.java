@@ -24,6 +24,11 @@ import java.util.concurrent.ConcurrentHashMap;
  *       то же самое, но для компенсирующей операции (OrderCancelled ->
  *       платёж REFUNDED). Сбой компенсации НЕ теряет её: маркер и refund
  *       в одной транзакции, redelivery повторяет с нуля.</li>
+ *   <li>этап 13: {@code AFTER_PUBLISH} — краш ПОСЛЕ бизнес-операции (маркер +
+ *       платёж закоммичены) и ПОСЛЕ публикации PaymentCompleted, но ДО
+ *       коммита offset (ack). Redelivery доставляет OrderCreated ещё раз —
+ *       идемпотентность по eventId гасит дубль: платёж один, маркер один,
+ *       PaymentCompleted один (не опубликуется повторно — он уже в топике).</li>
  * </ul>
  *
  * <p>Сбой одноразовый (one-shot): срабатывает один раз и сам снимается —
@@ -47,7 +52,10 @@ public class ConsumerFaultSimulator {
         /** Этап 8: сбой компенсации до маркера eventId. */
         REFUND_BEFORE_MARKER,
         /** Этап 8: сбой компенсации после маркера, до refund. */
-        REFUND_AFTER_MARKER
+        REFUND_AFTER_MARKER,
+        /** Этап 13: краш после бизнес-коммита и публикации PaymentCompleted,
+         *  до коммита offset (ack) — проверка: redelivery не создаёт дублей. */
+        AFTER_PUBLISH
     }
 
     private static final Logger log = LoggerFactory.getLogger(ConsumerFaultSimulator.class);

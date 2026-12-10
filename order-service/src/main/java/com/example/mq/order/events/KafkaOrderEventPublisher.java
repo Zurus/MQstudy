@@ -104,29 +104,36 @@ public class KafkaOrderEventPublisher implements com.example.mq.order.outbox.Ord
     }
 
     /**
-     * Опубликовать событие, дождавшись подтверждения брокера
-     * (acks=all, delivery.timeout.ms=10s, retries=5 внутри него).
-     *
-     * <p>Метод блокирующий: вызывается из relay (фоновая scheduled-задача),
-     * не из бизнес-транзакции и не из REST-тредов.
-     *
-     * @param type заголовок x-event-type (тип события для consumer'а, этап 8)
-     * @throws EventPublishException брокер не подтвердил (таймаут/ошибка)
-     *         — relay обработает: retry с backoff / FAILED.
+     * Этап 13: собрать Kafka-запись для события (конверт + заголовки),
+     * не отправляя. Используется transactional-путём relay (все записи
+     * группы — в одной Kafka-транзакции) и {@link #publish}.
      */
-    private void publish(String type, UUID orderId, Object event) {
-        String payload;
+    @Override
+    public org.apache.kafka.clients.producer.ProducerRecord<String, String> toRecord(Object event) {
+        String type;
+        UUID orderId;
+        if (event instanceof OrderCreatedEvent e) {
+            type = KafkaConstants.EVENT_ORDER_CREATED;
+            orderId = e.orderId();
+        } else if (event instanceof OrderPaidEvent e) {
+            type = KafkaConstants.EVENT_ORDER_PAID;
+            orderId = e.orderId();
+        } else if (event instanceof OrderCancelledEvent e) {
+            type = KafkaConstants.EVENT_ORDER_CANCELLED;
+            orderId = e.orderId();
+        } else if (event instanceof OrderFailedEvent e) {
+            type = KafkaConstants.EVENT_ORDER_FAILED;
+            orderId = e.orderId();
+        } else if (event instanceof OrderConfirmedEvent e) {
+            type = KafkaConstants.EVENT_ORDER_CONFIRMED;
+            orderId = e.orderId();
+        } else {
+            throw new EventPublishException("Unsupported event type: " + event.getClass().getName());
+        }
         try {
             // Этап 8D: тело — конверт (eventId/eventType/eventVersion/
             // occurredAt/correlationId/payload), а не голое событие
-            payload = codec.encode(type, event);
-        } catch (JsonProcessingException e) {
-            throw new EventPublishException("Cannot serialize " + type + " for orderId=" + orderId
-                    + ": " + e.getMessage(), e);
-        }
-        try {
-            // .get() ждёт полный delivery producer'а (с retry внутри
-            // delivery.timeout): возврат = подтверждение брокера (acks=all)
+            String payload = codec.encode(type, event);
             org.apache.kafka.clients.producer.ProducerRecord<String, String> record =
                     new org.apache.kafka.clients.producer.ProducerRecord<>(
                             KafkaConstants.ORDERS_EVENTS_TOPIC, orderId.toString(), payload);
@@ -138,6 +145,29 @@ public class KafkaOrderEventPublisher implements com.example.mq.order.outbox.Ord
                 record.headers().add(KafkaConstants.CORRELATION_ID_HEADER,
                         meta.correlationId().getBytes(StandardCharsets.UTF_8));
             }
+            return record;
+        } catch (JsonProcessingException e) {
+            throw new EventPublishException("Cannot serialize " + type + " for orderId=" + orderId
+                    + ": " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Опубликовать событие, дождавшись подтверждения брокера
+     * (acks=all, delivery timeout внутри него).
+     *
+     * <p>Метод блокирующий: вызывается из relay (фоновая scheduled-задача),
+     * не из бизнес-транзакции и не из REST-тредов.
+     *
+     * @throws EventPublishException брокер не подтвердил (таймаут/ошибка)
+     *         — relay обработает: retry с backoff / FAILED.
+     */
+    private void publish(String type, UUID orderId, Object event) {
+        try {
+            // .get() ждёт полный delivery producer'а (с retry внутри
+            // delivery timeout): возврат = подтверждение брокера (acks=all)
+            org.apache.kafka.clients.producer.ProducerRecord<String, String> record =
+                    toRecord(event);
             SendResult<String, String> result = kafka.send(record).get();
             // Этап 9: «отправлено» растёт ТОЛЬКО после подтверждения брокера
             producerMetrics.recordSent(KafkaConstants.ORDERS_EVENTS_TOPIC);

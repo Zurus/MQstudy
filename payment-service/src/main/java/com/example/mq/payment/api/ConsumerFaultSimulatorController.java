@@ -62,7 +62,7 @@ public class ConsumerFaultSimulatorController {
                     point.toUpperCase(Locale.ROOT).replace('-', '_'));
         } catch (IllegalArgumentException e) {
             throw new NotFoundException("Unknown fault point: " + point
-                    + " (expected: before-marker, after-marker)");
+                    + " (expected: before-marker, after-marker, after-publish)");
         }
     }
 }

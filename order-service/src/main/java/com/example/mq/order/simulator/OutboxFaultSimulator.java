@@ -23,6 +23,10 @@ import java.util.concurrent.ConcurrentHashMap;
  *       Kafka, но ДО пометки записи PROCESSED. Запись остаётся PENDING —
  *       relay опубликует событие ВТОРОЙ раз (at-least-once!); дубль
  *       гасит идемпотентность consumer'а (этап 6, маркер eventId).</li>
+ *   <li>Этап 13: {@code MID_TRANSACTION} — краш ВНУТРИ Kafka-транзакции
+ *       transactional outbox (после первой записи, до commit). Вся
+ *       транзакция откатывается (abort): ни одной записи группы нет в топике
+ *       (для read_committed consumer'ов), relay повторит всю группу целиком.</li>
  * </ul>
  *
  * <p>Сбой одноразовый (one-shot): срабатывает один раз и сам снимается.
@@ -34,7 +38,9 @@ public class OutboxFaultSimulator {
         /** Краш между сохранением заказа и записью события в outbox. */
         AFTER_ORDER_SAVE,
         /** Краш в relay между публикацией в Kafka и пометкой PROCESSED. */
-        AFTER_PUBLISH
+        AFTER_PUBLISH,
+        /** Этап 13: краш внутри Kafka-транзакции (abort всей группы записей). */
+        MID_TRANSACTION
     }
 
     private static final Logger log = LoggerFactory.getLogger(OutboxFaultSimulator.class);
