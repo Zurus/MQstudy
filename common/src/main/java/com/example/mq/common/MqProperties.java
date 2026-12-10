@@ -36,6 +36,12 @@ public class MqProperties {
     /** Этап 13: Kafka-продюсер (идемпотентность, retry, delivery timeout). */
     private final Producer producer = new Producer();
 
+    /** Этап 14: rate limiting вызовов к зависимым сервисам (платёжный шлюз). */
+    private final RateLimit rateLimit = new RateLimit();
+
+    /** Этап 14: circuit breaker вокруг вызовов зависимого сервиса. */
+    private final CircuitBreaker circuitBreaker = new CircuitBreaker();
+
     public MqProperties() {
     }
 
@@ -65,6 +71,14 @@ public class MqProperties {
 
     public Producer getProducer() {
         return producer;
+    }
+
+    public RateLimit getRateLimit() {
+        return rateLimit;
+    }
+
+    public CircuitBreaker getCircuitBreaker() {
+        return circuitBreaker;
     }
 
     public static class Producer {
@@ -190,6 +204,60 @@ public class MqProperties {
      *       брокер отдаёт за запрос (мелкие частые vs крупные редкие).</li>
      * </ul>
      */
+    /**
+     * Этап 14: rate limiting вызовов к зависимым сервисам (платёжный
+     * шлюз, БД). Лимит стоит на стороне consumer'а: сообщения копятся
+     * в брокере, а зависимость получает не более permits-per-second.
+     */
+    public static class RateLimit {
+        /** Включён ли rate limiter (по умолчанию выключен — включается сервисами). */
+        private boolean enabled = false;
+        /** Средняя частота вызовов, permits/сек. */
+        private double permitsPerSecond = 10;
+        /** Пиковый выброс (ведро токенов): сколько вызовов подряд при полном ведре. */
+        private int burstCapacity = 20;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public double getPermitsPerSecond() { return permitsPerSecond; }
+        public void setPermitsPerSecond(double permitsPerSecond) { this.permitsPerSecond = permitsPerSecond; }
+        public int getBurstCapacity() { return burstCapacity; }
+        public void setBurstCapacity(int burstCapacity) { this.burstCapacity = burstCapacity; }
+    }
+
+    /**
+     * Этап 14: circuit breaker вокруг вызовов зависимого сервиса: после
+     * порога сбоев в пределах окна — OPEN (fail fast, сервис не давим),
+     * после openDuration — half-open-проба, успех — CLOSED.
+     */
+    public static class CircuitBreaker {
+        /** Включён ли breaker (по умолчанию выключен — включается сервисами). */
+        private boolean enabled = false;
+        /** Имя breaker'а (метрики, лог). */
+        private String name = "payment-gateway";
+        /** Сколько сбоев в пределах failure-window открывает circuit. */
+        private int failureThreshold = 5;
+        /** Окно накопления сбоев. */
+        private Duration failureWindow = Duration.ofSeconds(10);
+        /** Как долго circuit остаётся OPEN перед half-open-пробой. */
+        private Duration openDuration = Duration.ofSeconds(10);
+        /** Сколько half-open-проб одновременно (1 — одна «разведка»). */
+        private int halfOpenPermits = 1;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public String getName() { return name; }
+        public void setName(String name) { this.name = name; }
+        public int getFailureThreshold() { return failureThreshold; }
+        public void setFailureThreshold(int failureThreshold) { this.failureThreshold = failureThreshold; }
+        public Duration getFailureWindow() { return failureWindow; }
+        public void setFailureWindow(Duration failureWindow) { this.failureWindow = failureWindow; }
+        public Duration getOpenDuration() { return openDuration; }
+        public void setOpenDuration(Duration openDuration) { this.openDuration = openDuration; }
+        public int getHalfOpenPermits() { return halfOpenPermits; }
+        public void setHalfOpenPermits(int halfOpenPermits) { this.halfOpenPermits = halfOpenPermits; }
+    }
+
     public static class Consumer {
 
         private final Rabbit rabbit = new Rabbit();

@@ -21,6 +21,7 @@ import org.springframework.kafka.support.Acknowledgment;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -211,7 +212,8 @@ public class KafkaConsumerPipeline {
             toDlt(record, ack, DlqReasons.INVALID_JSON, e.getMessage());
             return;
         }
-        handleParsed(record, ack, name, event, schema, business, handler);
+        // legacy-путь (плоский JSON): occurredAt неизвестен — e2e не меряем (null)
+        handleParsed(record, ack, name, event, schema, business, handler, null);
     }
 
     /**
@@ -346,15 +348,17 @@ public class KafkaConsumerPipeline {
             return;
         }
 
-        // 5) общий хвост: schema/business -> retry -> handler
-        handleParsed(record, ack, expectedType, event, schema, business, handler);
+        // 5) общий хвост: schema/business -> retry -> handler.
+        // occurredAt из конверта — для end-to-end latency (этап 14)
+        handleParsed(record, ack, expectedType, event, schema, business, handler,
+                env.occurredAt());
     }
 
     /** Общий хвост конвейера: schema -> business -> handler с bounded retry. */
     private <E> void handleParsed(ConsumerRecord<String, String> record, Acknowledgment ack,
                                   String name, E event,
                                   Validator<E> schema, Validator<E> business,
-                                  Consumer<E> handler) {
+                                  Consumer<E> handler, java.time.Instant occurredAt) {
         long startNanos = System.nanoTime();
         String schemaError = safeValidate(schema, event);
         if (schemaError != null) {
@@ -390,6 +394,11 @@ public class KafkaConsumerPipeline {
                 // Этап 9: успешная обработка (тайминг включает bounded retry-задержки)
                 log.info("Processed {} successfully (ack, offset committed): key={}, offset={}, duration={}ms",
                         name, record.key(), record.offset(), durationMs);
+                // Этап 14: e2e latency — от occurredAt в событии до обработки
+                if (consumerMetrics != null && occurredAt != null) {
+                    consumerMetrics.recordE2eLatency(name,
+                            Duration.between(occurredAt, Instant.now()));
+                }
                 finish(name, startNanos, "success", null);
                 return;
             } catch (TransientException | DataAccessException | EventPublishException e) {
@@ -444,6 +453,11 @@ public class KafkaConsumerPipeline {
         // Этап 9: исход обработки (success/error) — отдельный счётчик,
         // вызывается ровно один раз на сообщение (успех или любой исход DLQ)
         consumerMetrics.recordProcessed(result);
+        // Этап 14: throughput — только успешная обработка считается
+        // «поточной способностью» consumer'а
+        if ("success".equals(result)) {
+            consumerMetrics.recordThroughputTick();
+        }
         if (errorType != null) {
             consumerMetrics.recordError(errorType);
         }

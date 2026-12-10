@@ -69,6 +69,8 @@ public class ConsumerMetrics {
     private final LongAdder retryEvents = new LongAdder();
     private final RateWindow errorWindow = new RateWindow();
     private final RateWindow retryWindow = new RateWindow();
+    // Этап 14: throughput (msg/sec, скользящее 60s окно)
+    private final RateWindow throughputWindow = new RateWindow();
 
     public ConsumerMetrics(MeterRegistry registry, String service) {
         this.registry = registry;
@@ -85,6 +87,15 @@ public class ConsumerMetrics {
                 .tags(Tags.of("service", service))
                 .description("Retry attempts per minute (sliding 60s window)")
                 .register(registry);
+        Gauge.builder("mq.consumer.throughput", this::throughputPerSecond)
+                .tags(Tags.of("service", service))
+                .description("Processed events per second (sliding 60s window, success only)")
+                .register(registry);
+    }
+
+    /** Доступ к registry (тесты, отладка: чтение таймеров/счётчиков). */
+    public MeterRegistry registry() {
+        return registry;
     }
 
     // ============================ ЗАПИСЬ (линия обработки) ============================
@@ -200,6 +211,50 @@ public class ConsumerMetrics {
     /** Ошибок в минуту по скользящему окну. */
     public double errorRatePerMinute() {
         return errorWindow.ratePerMinute();
+    }
+
+    // ============================ Этап 14: throughput / e2e / resilience ============================
+
+    /**
+     * Этап 14: тик throughput (msg/sec, скользящее окно 60s). Вызывается
+     * после УСПЕШНОЙ обработки — метрика показывает, сколько событий
+     * consumer реально проходит в секунду.
+     */
+    public void recordThroughputTick() {
+        throughputWindow.tick();
+    }
+
+    /** Текущий throughput, msg/sec (скользящее окно 60s). */
+    public double throughputPerSecond() {
+        return throughputWindow.ratePerMinute() / 60.0;
+    }
+
+    /**
+     * Этап 14: end-to-end latency одного события — от occurredAt в событии
+     * (бизнес-факт в order-service) до обработки consumer'ом. Это «время,
+     * которое клиент ждал результата». Теги динамические (event-type) —
+     * берём timer из registry по ID (Micrometer дедуплицирует метры).
+     */
+    public void recordE2eLatency(String eventType, Duration latency) {
+        Timer.builder("mq.consumer.e2e.latency")
+                .tags("service", service, "event-type", eventType)
+                .description("End-to-end latency: from event occurredAt to consumer processing")
+                .register(registry)
+                .record(latency);
+    }
+
+    /**
+     * Этап 14: consumer ждал rate limiter {@code waitedMillis} мс. Рост
+     * метрики — зависимость не успевает, backpressure активно работает.
+     */
+    public void recordRateLimitWait(long waitedMillis) {
+        if (waitedMillis > 0) {
+            Timer.builder("mq.consumer.rate-limit.wait")
+                    .tags("service", service)
+                    .description("Time consumer spent waiting for the rate limiter")
+                    .register(registry)
+                    .record(Duration.ofMillis(waitedMillis));
+        }
     }
 
     /** Retry-попыток в минуту по скользящему окну. */

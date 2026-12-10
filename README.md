@@ -22,6 +22,7 @@ partitions/keys/consumer groups, идемпотентность, saga, набл�
 | **11** | **Финализация: аудит и доработка кода/тестов/документации, Docker Compose, финальная проверка (полная сборка, полный список тестов, архитектура, концепты)** | ✅ **завершён** |
 | **12** | **Контракты событий: JSON Schema + локальный Schema Registry (аналог Confluent Schema Registry), валидация на producer'е и consumer'е, backward-совместимая эволюция (опциональное поле, новое значение enum, новая версия), несовместимые изменения — reject/DLT, контрактные тесты** | ✅ **завершён** |
 | **13** | **Exactly-once semantics и идемпотентный producer: idempotent producer (retry + дедупликация на брокере), transactional outbox (события агрегата — одна Kafka-транзакция), read_committed consumer, лаборатория delivery semantics (at-most-once / at-least-once / effectively-once / EOS in Kafka Streams), почему exactly-once не отменяет бизнес-идемпотентность** | ✅ **завершён** |
+| **14** | **Производительность, масштабирование, backpressure и защита зависимостей: нагрузочные сценарии 1 000/10 000 заказов, медленный consumer, несколько consumer'ов и партиций; метрики throughput/e2e latency/lag/DB pool; rate limiting (token bucket) + circuit breaker (fail fast, half-open probe) против retry-лавины; load-lab (6 сценариев) и E2E-тест 1000 заказов; почему больше партиций не всегда лучше, как не перегрузить БД** | ✅ **завершён** |
 
 Каждый этап — git-тег `stage-N`, независимо запускаемый, с зелёными тестами.
 
@@ -4583,3 +4584,257 @@ idempotent producer убивает дубли «повтора после тай
 `eventId` в consumer'е остаётся **последним и обязательным** уровнем —
 exactly-once уменьшает частоту дублей, идемпотентность — закрывает
 последнее окно.
+
+---
+
+## Этап 14: производительность, масштабирование, backpressure и защита зависимостей
+
+> Нагрузка — это не «посмотреть, не упадёт ли». Нагрузка — это способ
+> увидеть, **где система сжимается**: кто не успевает, что копится,
+> что перегревается. Этап собирает всё, что разбросано по 8E/9/10,
+> в единую дисциплину: метрики, настройки, protection-примитивы.
+
+### 14.1 Нагрузочный сценарий
+
+Два размера из задания: **1 000** и **10 000 заказов**; медленный
+`payment-service` (шлюз «думает»); несколько consumer'ов (consumer
+group из N членов); несколько партиций (`orders.events` — 3).
+
+| Среда | Как прогоняется | Что проверяет |
+|---|---|---|
+| **Testcontainers (IT)** | `LoadIntegrationTest` (payment-service) | 1 000 заказов через ЖИВОЙ сервис: без потерь, backlog копится и рассасывается, e2e latency, rate limit, breaker CLOSED, DLT пуста, HikariCP-метрики |
+| **Testcontainers (IT)** | `LoadLabIntegrationTest` (модуль `load-lab`) | 6 сценариев на чистой Kafka: baseline 1000, load 10000 (slow), баланс consumer group, redelivery без дублей, rate limit, circuit breaker |
+| **Локально** | `./scripts/load-test.sh` | 1 000 + волна при остановленном consumer'е; сводка метрик из `/actuator/metrics` |
+| **Standalone** | `mvn -pl load-lab spring-boot:run -Dspring-boot.run.args="--app.load.scenario=load10000"` | любой сценарий `load-lab` против любой живой Kafka |
+
+### 14.2 Метрики: что меряем и где
+
+| Метрика | Значение | Где |
+|---|---|---|
+| `mq.consumer.process.time` | processing time (timer, timer по event/result) | payment-service `/actuator/metrics` |
+| `mq.consumer.lag` | lag по партициям (gauge), `sum` — total | там же; формула `endOffset - committedOffset` |
+| `mq.queue.depth` | глубина очереди (RabbitMQ-режим) | там же |
+| `mq.consumer.messages.received` | входящий throughput (counter) | там же |
+| `mq.consumer.throughput` | **обработанный** throughput, msg/s (60s окно) | Этап 14: тикается на успех обработки |
+| `mq.consumer.e2e.latency` | **e2e latency**: от `occurredAt` в событии до обработки | Этап 14 (timer) |
+| `mq.consumer.errors` / `mq.consumer.error.rate` | ошибки: total и скользящая 60s | этапы 8E/9 |
+| `mq.consumer.retries` / `mq.consumer.retry.rate` | retry-попытки: total и rate | этапы 8E/9 |
+| `mq.consumer.rate-limit.wait` | **сколько consumer ждал токены** (timer) | Этап 14 |
+| `mq.circuit-breaker.state` | 0=CLOSED, 1=OPEN, 2=HALF_OPEN (gauge) | Этап 14 |
+| `mq.circuit-breaker.rejected` | fail-fast отказы (counter) | Этап 14 |
+| `hikaricp.connections.active` / `.pending` / `hikaricp.connections` | **DB pool usage**: заняты/ждут/весь пул | HikariCP + Micrometer |
+| `http.server.requests` | REST throughput/latency | Spring Boot Actuator |
+
+Ключевое различие двух «latency»:
+- **processing time** — сколько consumer тратит на само обработку
+  (один заказ, от poll до commit);
+- **e2e latency** — сколько заказ ждал в общей сложности: очередь +
+  backpressure + retry. В спокойной системе p99(e2e) ≈ p99(process);
+  под нагрузкой e2e растёт первым — именно её смотрят пользователи.
+
+### 14.3 Backpressure: как система «тормозит», не теряя данные
+
+Идея одна: **брокер — амортизатор**. Когда потребитель медленнее
+producer'а, сообщения копятся в брокере (lag/depth растут), а не
+теряются и не переполняют память consumer'а. Тормоза:
+
+| Транспорт | Механизм | Настройка |
+|---|---|---|
+| RabbitMQ | `basic.qos`: брокер отдаёт consumer'у не больше **prefetch** неподтверждённых сообщений; новые — только после ack | `spring.rabbitmq.listener.simple.prefetch: 10`, `concurrency: 2`, `max-concurrency: 4` |
+| Kafka | `max.poll.records` — сколько записей за `poll()` (меньше — чаще commit, ниже пик нагрузки на БД); `fetch.min.bytes`/`fetch.max.wait` — батчинг с брокера | `app.mq.consumer.kafka.max-poll-records: 50`, `concurrency: 2` |
+| Общее (Этап 14) | **rate limiter на вызов зависимости**: consumer не «гонит» шлюз быстрее, чем тот выдерживает; избыток ждёт (и копируется в брокере) | `app.mq.rate-limit.*` (Kafka-профиль) |
+
+Правильная диагностика: lag растёт **и** throughput consumer'а
+ограничен (не падает до 0) — это здоровый backpressure. Lag растёт
+**и** throughput = 0 — consumer мёртв/завис (см. инцидент, Этап 10).
+
+### 14.4 Throughput и latency
+
+- **Throughput** (msg/s) — сколько система проходит в целом. Замеряется
+  на SUCCESS (обработано и закоммичено), а не на «получено»: получено,
+  но висит в retry, — это не throughput.
+- **Latency** смотрят **перцентилями** (p50/p95/p99), а не средним:
+  среднее скрывает хвост. Если p99(e2e) = 5 c, а p50 = 100 мс — у 1%
+  пользователей заказ «зависает» на 5 секунд, и это инцидент.
+- Под нагрузкой e2e latency ≈ время ожидания в backpressure: backlog
+  1000 сообщений при throughput 100/s → среднее ожидание ~10 с.
+  Это не баг — это математика очереди (law of queueing). Либо
+  ускоряем consumer, либо добавляем членов группы, либо принимаем latency.
+
+`LoadLabIntegrationTest` печатает и сравнивает обе величины;
+`load-lab` считает p50/p95/p99 по каждому сценарию.
+
+### 14.5 Consumer lag: когда норма, когда инцидент
+
+`lag = endOffset - committedOffset` по партиции, total — сумма.
+
+| Ситуация | Lag | Вердикт |
+|---|---|---|
+| Поток пришёл, consumer в норме | растёт на секунды, падает к 0 | норма (backlog «всплеск») |
+| Медленный consumer, стабильный поток | высокий, но throughput > 0 и backlog стабилен | допустимо, но latency выросла — решаем масштабирование |
+| Медленный consumer, большой поток (10 000) | растёт до пика, затем монотонно падает к 0 | **норма этапа**: producer уехал, consumer догоняет, потерь нет |
+| Consumer упал/завис | растёт бесконечно, throughput = 0 | **инцидент** (этап 10) |
+| Lag 0, но e2e p99 большой | 0 | bottleneck не в доставке, а в обработке — смотрим process.time |
+
+Правило: **lag — это долг**. Краткосрочный долг — нормально (брокер —
+амортизатор), растущий в бесконечность — нет.
+
+### 14.6 Выбор партиций, consumer'ов, prefetch, batch
+
+| Параметр | Как выбирается в проекте | Почему |
+|---|---|---|
+| Партиции `orders.events` | **3** | ≥ максимального числа consumer'ов, которые реально планируем (3); каждая партиция — один «поток параллелизма» |
+| Consumer'ов (членов группы) | **2–3** (конкурентность listener'а) | больше партиций — нет смысла (лишние члены сидят без работы); меньше — не используем все партиции |
+| `max.poll.records` | **50** | баланс: 1 — максимум ack-частоты, минимум throughput; 1000 — пиковая нагрузка на БД и «долгий» offset; 50 — часто коммит, умеренный batch |
+| RabbitMQ `prefetch` | **10** | in-flight на один consumer-поток; 1 — максимум backpressure, минимум throughput; 10 — «пакет» для БД-батча |
+| `concurrency` (оба транспорта) | **2** (Kafka ≤ партиций; Rabbit — потоки listener'а) | параллельная обработка; ограниченно числом партиций/ядер/пула БД |
+
+**Почему больше партиций НЕ всегда лучше:**
+1. Потолок масштабируемости — число consumer'ов: 3 партиции дают не
+   больше 3x параллелизма, сколько бы инстансов ни запускали.
+2. Больше партиций — больше «хвостов»: при `max.poll.records` и
+   rebalance каждая партиция — свой offset, свой backlog; хвост
+   самой полной партиции определяет общий lag.
+3. Если ключ — `orderId` (у нас: все события заказа в одной партиции),
+   партиционирование по ключу даёт **упорядоченность внутри заказа**,
+   а не равномерность: горячие клиенты (много заказов) дают горячую
+   партицию. Масштабирование «горячего клиента» — не партициями.
+4. `partition count` меняется только очисткой топика — это не «ручка
+   регулировки на лету». Правильный размер: от целевого пикового
+   parallelism, а не «попробуем 32».
+
+**Почему больше consumer'ов НЕ всегда лучше:** член группы получает
+партиции по ребалансу; N+1-й consumer в группе из N партиций —
+бесполезен и участвует в ребалансах. Параллелизм внутри одного
+consumer'а (потоки) не увеличивает число партиций, которые он
+обслуживает — он только делит batch.
+
+### 14.7 Как не перегрузить БД
+
+Главное неравенство: **одновременно в работе ≤ concurrency × max.poll.records
+сообщений → ≤ concurrency × max.poll.records SQL-операций** → пул
+соединений (`hikari.maximum-pool-size`) должен покрывать peak:
+
+```
+payment-service:  concurrency=2, max-poll.records=50, pool=10
+  worst case: 2 потока × 50 записей = 100 операций в «полёте»,
+  но каждый поток берёт соединение только на SQL-момент
+  (~1 мс из ~10 мс обработки) → 10 соединений достаточно.
+  Метрики: hikaricp.connections.active < 10, .pending ≈ 0.
+```
+
+Признак перегрузки пула: `hikaricp.connections.pending > 0` растёт —
+потоки ждут соединения, throughput падает, e2e растёт. Лечение:
+(а) уменьшить `max.poll.records`/`prefetch` (меньше операций в «полёте»),
+(б) увеличить пул (до лимита БД), (в) batching в SQL (N upsert'ов в
+одном query вместо N отдельных). **Никогда** не «добавим ещё consumer'ов»
+— пул не растёт вместе с ними, и перегрузка станет хуже.
+
+### 14.8 Rate limiting: token bucket (защита зависимости)
+
+`common/resilience/RateLimiter` — классический token bucket:
+
+- `permitsPerSecond` — средняя скорость (токены капают равномерно);
+- `burstCapacity` — размер ведра (разрешённый пик: полное ведро
+  позволяет мгновенный burst, дальше — не быстрее среднего);
+- `acquire()` **блокирует** и возвращает время ожидания — отказов нет,
+  есть замедление (backpressure к зависимости);
+- потокобезопасен (один экземпляр на все consumer-потоки).
+
+Где стоит: **на стороне consumer'а, перед вызовом зависимости**
+(`GatewayResilience.protect()` → `RateLimiter` → `CircuitBreaker` → шлюз).
+Почему не на producer'е: producer обычно в порядке — не успевает
+зависимость. Замедляем того, кто вызывает.
+
+```yaml
+# payment-service (Kafka-профиль), по умолчанию вкл:
+app.mq.rate-limit.enabled: true
+app.mq.rate-limit.permits-per-second: 10   # шлюз получает ≤ 10 вызовов/с
+app.mq.rate-limit.burst-capacity: 20       # пик — до 20 подряд
+```
+
+Метрика `mq.consumer.rate-limit.wait` (timer): сумма ожидания =
+«сколько backpressure удержал поток». Растёт постоянно — лимит
+мал, либо зависимость деградирует (тогда ещё и breaker откроется).
+
+### 14.9 Circuit breaker и retry-лавина
+
+`common/resilience/CircuitBreaker` — три состояния:
+
+```
+        failureThreshold сбоев в failureWindow          openDuration
+CLOSED ──────────────────────────────> OPEN ─────────────────────────> HALF_OPEN
+   ^                                    │  (fast-fail: вызов не доходит
+   │                                    │   до зависимости, бросаем
+   └────────── half-open probe OK ──────┘   CircuitBreakerOpenException)
+                    (probe FAIL -> снова OPEN)
+```
+
+- **Fast-fail**: OPEN не «зависает», а мгновенно возвращает
+  `CircuitBreakerOpenException` — наследник `TransientException`.
+  Consumer видит retryable-ошибку и повторяет позже (bounded retry,
+  backoff) — сообщение не теряется, а зависимость не давим.
+- **Half-open probe**: один пробный вызов (halfOpenPermits=1); успех —
+  CLOSED, неудача — снова OPEN. Зависимость «опрашивается» не потоком
+  retry'ов, а одним вызовом.
+- **Не сбой**: `NonRetryableException` (отказ платежа — decline)
+  НЕ открывает circuit: шлюз ответил, он жив; просто клиент
+  не прошёл. (Иначе «плохие клиенты» бы открывали breaker.)
+- Метрики: `mq.circuit-breaker.state` (gauge) и
+  `mq.circuit-breaker.rejected` (fail-fast отказы, counter).
+
+**Retry-лавина** — когда каждый retry'нутый вызов генерирует новые
+вызовы (retry × consumer'ов × партиций), и мёртвый шлюз получает
+в 10 раз больше нагрузки, чем был здоров. Три контура защиты
+(все в проекте):
+
+1. **Bounded retry** (этап 3): максимум N попыток с backoff
+   (`max-retries=3`, `backoff-base=1s` → 1s/2s/4s) — нет бесконечных повторов;
+2. **Backoff растёт** — пик retry-потока убывает во времени, а не
+   резонирует; retry'ы идут через ту же очередь/топик, а не «в лоб»;
+3. **Circuit breaker** (этап 14): после порога сбоев retry'ы вообще
+   не доходят до шлюза (fast-fail) — давление падает до нуля.
+
+Итог: шлюз, упавший под нагрузкой, получает во время ремонта
+~0 вызовов, а не лавину. После восстановления — один half-open probe.
+
+### 14.10 Нагрузочные сценарии и их проверки
+
+Модуль `load-lab` (чистая Kafka, без Spring) — детерминированные
+сценарии, каждый со своими «красными флажками»:
+
+| Сценарий | Параметры | Красные флаги (assert) |
+|---|---|---|
+| `baseline1000` | 1000, 3 парт., 3 consumer | lost=0, dlt=0, endLag=0, throughput>0 |
+| `load10000` (slow) | 10000, 3 парт., 3 consumer, 2 мс/заказ + шлюз 1 мс | **peakLag > total/2** (backlog копился), endLag=0, lost=0 |
+| `multipleConsumers` | 600, 3 парт., 3 consumer | каждый член группы ровно 200 (1/3) |
+| `redeliveryNoDuplicates` | 100, 1 парт., consumer «крашится» на 50-м | rawDeliveries > 100 (dубли доставки), uniqueEffects=100 (дублей-эффектов нет), lost=0 |
+| `rateLimitedGateway` | 100, шлюз 10 мс, лимит 30/s burst 5 | limiterWait > 1 c, duration > 2.5 c, пиковый throughput ≤ 60/s |
+| `circuitBreaker` | 30, шлюз «мёртв» 5 первых, threshold 5, open 1.2 c | maxState=OPEN, rejected>0, gatewayCalls < 15 (шлюз защищён), dlt=1, lost=0 |
+
+Каждый сценарий печатает `LoadScenarioOutcome.summary()`:
+produced/raw/unique/dlt/lost, throughput (peak/avg), e2e p50/p95/p99,
+peak/end lag, per-member, gateway (calls/failures/rejected/maxState).
+
+Без Docker: `GatewaySimulatorTest` (unit: детерминированные сбои,
+breaker fast-fail, rate limit) + `mvn -pl load-lab spring-boot:run`
+против любой живой Kafka (сценарии: baseline1000 / load10000 / share /
+redelivery / rate-limit / breaker).
+
+### 14.11 Итог этапа
+
+- **Backpressure — норма**: медленный consumer не теряет сообщения —
+  backlog копится в брокере (lag/depth), потом рассасывается.
+  Потери возможны только при неправильных настройках (авто-коммит до
+  обработки, бесконечный retry без DLT) — в проекте их нет.
+- **Масштабируемость ограничена партициями** (Kafka) и concurrency
+  (RabbitMQ); больше инстансов — не равно больше throughput.
+- **Защита зависимостей**: rate limiter (не давить здоровый шлюз) +
+  circuit breaker (не давить мёртвый) + bounded retry (не лавина).
+  Все три — на стороне consumer'а, метрики показывают работу.
+- **БД**: concurrency × max.poll.records ≤ что выдерживает пул;
+  `hikaricp.connections.pending` — индикатор перегрузки.
+- **Метрики отражают нагрузку**: throughput (success-only), e2e
+  latency (p50/p95/p99), lag (peak/end), rate-limit wait, breaker
+  state/rejected, DB pool — в `LoadIntegrationTest` и
+  `LoadLabIntegrationTest` каждая метрика проверяется своим assert'ом.

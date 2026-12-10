@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # ============================================================================
-# Этап 8E: нагрузочный сценарий — медленный consumer, backpressure,
-# остановка/восстановление consumer'а.
+# Этапы 8E + 14: нагрузочный сценарий — медленный consumer, backpressure,
+# остановка/восстановление consumer'а, защита зависимостей (rate limit +
+# circuit breaker — включены в Kafka-профиле payment-service).
 #
-# Сценарий (подробности — README «Этап 8E. Нагрузочный сценарий»):
+# Сценарий (подробности — README «Этап 8E. Нагрузочный сценарий» и
+# «Этап 14. Производительность, масштабирование, backpressure»):
 #   1. broker'ы подняты (docker compose, профили postgres + kafka);
 #   2. сценарий сам запускает order-service и payment-service (Kafka-режим);
 #   3. «замедляет» платёжный шлюз payment-service (медленный consumer);
@@ -15,7 +17,8 @@
 #      lag продолжает расти -> запускаем payment-service обратно ->
 #      все накопленные события обработаны (redelivery, at-least-once);
 #   7. сводка метрик: mq.consumer.lag, mq.consumer.process.time,
-#      mq.consumer.errors, mq.consumer.error.rate, mq.consumer.retry.rate.
+#      mq.consumer.errors, mq.consumer.error.rate, mq.consumer.retry.rate
+#      + Этап 14: e2e latency, rate-limit wait, circuit breaker, DB pool.
 #
 # Использование:
 #   docker compose --profile postgres --profile kafka up -d   # broker'ы

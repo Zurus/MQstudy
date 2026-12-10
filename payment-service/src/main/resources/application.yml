@@ -9,7 +9,11 @@ spring:
     username: ${POSTGRES_USER:app}
     password: ${POSTGRES_PASSWORD:app}
     hikari:
-      maximum-pool-size: 10
+      # Этап 14: размер пула БД — верхняя грань одновременных SQL-операций.
+      # concurrency × max-poll.records НЕ должен значительно превышать пул,
+      # иначе потоки будут не обрабатывать сообщения, а ждать соединение
+      # (метрики: HikariPool-1 active/idle/pending).
+      maximum-pool-size: ${DB_POOL_SIZE:10}
   jpa:
     hibernate:
       ddl-auto: validate   # схема только из Flyway-миграций
@@ -93,6 +97,23 @@ app:
     # Этап 8E: период выборки lag (Kafka) и глубины очереди (Rabbit)
     metrics:
       sampler-interval: 15000  # мс (этап 8E: период выборки lag/queue depth)
+    # ==================== Этап 14: защита зависимостей ====================
+    # Rate limiting: шлюз получает не более permits-per-second; избыток
+    # копируется в брокере (backpressure), а не превращается в перегрузку.
+    # По умолчанию выключен (в Kafka-режиме включён профилем ниже).
+    rate-limit:
+      enabled: ${MQ_RATE_LIMIT_ENABLED:false}
+      permits-per-second: ${MQ_RATE_LIMIT_PERMITS:10}
+      burst-capacity: ${MQ_RATE_LIMIT_BURST:20}
+    # Circuit breaker: после failure-threshold сбоев в пределах окна —
+    # OPEN (fail fast, шлюз не давим), после open-duration — half-open-проба.
+    circuit-breaker:
+      enabled: ${MQ_CIRCUIT_BREAKER_ENABLED:false}
+      name: payment-gateway
+      failure-threshold: ${MQ_CB_FAILURE_THRESHOLD:5}
+      failure-window: 10s
+      open-duration: ${MQ_CB_OPEN_DURATION:10s}
+      half-open-permits: 1
     # Этап 5: выбор транспорта событий — включается ровно один.
     # Дефолт — RabbitMQ (этапы 3-4); Kafka включается профилем "kafka" ниже.
     rabbitmq:
@@ -115,3 +136,10 @@ app:
     enabled: false
   kafka:
     enabled: true
+  # Этап 14: в Kafka-режиме защита шлюза включена по умолчанию
+  # (значения переопределяются переменными окружения выше).
+  mq:
+    rate-limit:
+      enabled: true
+    circuit-breaker:
+      enabled: true

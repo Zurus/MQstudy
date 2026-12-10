@@ -18,6 +18,12 @@ class MqPropertiesTest {
         assertThat(properties.getConfirmTimeout()).isEqualTo(Duration.ofSeconds(5));
         assertThat(properties.getRetry().getMaxRetries()).isEqualTo(3);
         assertThat(properties.getRetry().getBackoffBase()).isEqualTo(Duration.ofSeconds(1));
+        // Этап 14: защиты зависимостей по умолчанию ВЫКЛЮЧЕНЫ
+        // (включаются сервисами в соответствующих профилях)
+        assertThat(properties.getRateLimit().isEnabled()).isFalse();
+        assertThat(properties.getCircuitBreaker().isEnabled()).isFalse();
+        assertThat(properties.getCircuitBreaker().getFailureThreshold()).isEqualTo(5);
+        assertThat(properties.getCircuitBreaker().getOpenDuration()).isEqualTo(Duration.ofSeconds(10));
     }
 
     @Test

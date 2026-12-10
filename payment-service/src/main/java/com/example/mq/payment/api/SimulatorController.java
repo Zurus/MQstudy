@@ -1,5 +1,6 @@
 package com.example.mq.payment.api;
 
+import com.example.mq.payment.resilience.GatewayResilience;
 import com.example.mq.payment.simulator.PaymentSimulator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -27,7 +28,9 @@ import java.util.Map;
  *       ({@code NonRetryableException} -> сразу DLQ, платёж FAILED);</li>
  *   <li><b>Этап 8E:</b> {@code /internal/simulator/slowdown?ms=2000} — шлюз
  *       медленный (каждый платёж занимает ms миллисекунд): медленный
- *       consumer, рост lag/глубины очереди, backpressure (см. README «Этап 8E»).</li>
+ *       consumer, рост lag/глубины очереди, backpressure (см. README «Этап 8E»);</li>
+ *   <li><b>Этап 14:</b> {@code /internal/simulator/state} показывает также
+ *       состояние circuit breaker и rate limiter (защита зависимостей).</li>
  * </ul>
  */
 @RestController
@@ -37,9 +40,11 @@ public class SimulatorController {
     private static final Logger log = LoggerFactory.getLogger(SimulatorController.class);
 
     private final PaymentSimulator simulator;
+    private final GatewayResilience resilience;
 
-    public SimulatorController(PaymentSimulator simulator) {
+    public SimulatorController(PaymentSimulator simulator, GatewayResilience resilience) {
         this.simulator = simulator;
+        this.resilience = resilience;
     }
 
     @PostMapping("/fail-all")
@@ -91,14 +96,23 @@ public class SimulatorController {
     }
 
     /**
-     * Текущее состояние симулятора (для мониторинга и load-скрипта):
-     * {@code {"gatewayDown":bool, "declineAll":bool, "gatewayDelayMs":n}}.
+     * Текущее состояние симулятора и защит (для мониторинга и load-скрипта):
+     * {@code {"gatewayDown":bool, "declineAll":bool, "gatewayDelayMs":n,
+     *         "rateLimit":{"enabled":bool, "availableTokens":n},
+     *         "circuitBreaker":{"enabled":bool, "state":"CLOSED", "rejected":n}}}
      */
     @GetMapping("/state")
     public ResponseEntity<Map<String, Object>> state() {
         return ResponseEntity.ok(Map.of(
                 "gatewayDown", simulator.isGatewayDown(),
                 "declineAll", simulator.isDeclineAll(),
-                "gatewayDelayMs", simulator.gatewayDelayMs()));
+                "gatewayDelayMs", simulator.gatewayDelayMs(),
+                "rateLimit", Map.of(
+                        "enabled", resilience.rateLimiter().isEnabled(),
+                        "availableTokens", Math.round(resilience.rateLimiter().availableTokens())),
+                "circuitBreaker", Map.of(
+                        "enabled", resilience.circuitBreaker().isEnabled(),
+                        "state", resilience.circuitBreaker().state().name(),
+                        "rejected", resilience.circuitBreaker().rejectedCount())));
     }
 }

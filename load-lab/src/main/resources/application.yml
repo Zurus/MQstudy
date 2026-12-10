@@ -1,0 +1,16 @@
+# Этап 14: нагрузочная лаборатория (standalone-режим против живой Kafka).
+#
+# Запуск:
+#   mvn -pl load-lab spring-boot:run -Dspring-boot.run.args="--app.load.scenario=baseline1000"
+#
+# Сценарии: baseline1000 | load10000 | share | redelivery | rate-limit | breaker
+app:
+  load:
+    scenario: baseline1000
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+
+logging:
+  level:
+    root: WARN
+    com.example.mq.loadlab: INFO

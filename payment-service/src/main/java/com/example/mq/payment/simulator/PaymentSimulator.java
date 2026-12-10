@@ -45,9 +45,27 @@ public class PaymentSimulator {
     private final AtomicLong gatewayDelayMs = new AtomicLong(0);
 
     /**
+     * Этап 14: защита шлюза (rate limiting + circuit breaker). Ставится
+     * Spring'ом (setter injection) из контекста; в unit-тестах без
+     * Spring — null, и protection выключен (чистое поведение этапа 3/8E).
+     */
+    private com.example.mq.payment.resilience.GatewayResilience resilience;
+
+    /** Этап 14: защита шлюза (Spring вставляет бин GatewayResilience). */
+    public void setResilience(com.example.mq.payment.resilience.GatewayResilience resilience) {
+        this.resilience = resilience;
+    }
+
+    /**
      * Имитация вызова платёжного шлюза: либо ничего не бросает (успех),
      * либо бросает TransientException / NonRetryableException; при включённом
      * замедлении — ещё и «думает» gatewayDelayMs миллисекунд (Этап 8E).
+     *
+     * <p>Этап 14: сам «звонок шлюзу» (gatewayDown/declineAll) идёт через
+     * {@link com.example.mq.payment.resilience.GatewayResilience}:
+     * rate limiter ограничивает СКОРОСТЬ вызовов, circuit breaker
+     * отказывает сразу, когда шлюз «лежит». Задержка (slowdown) — НЕ под
+     * breaker'ом: медленный ответ — не сбой.
      */
     public void process() {
         long delay = gatewayDelayMs.get();
@@ -59,6 +77,18 @@ public class PaymentSimulator {
                 return;
             }
         }
+        if (resilience != null) {
+            resilience.protect(() -> {
+                gatewayCall();
+                return null;
+            });
+        } else {
+            gatewayCall();
+        }
+    }
+
+    /** Сам «звонок шлюзу»: сбой (gatewayDown) или отклонение (declineAll). */
+    private void gatewayCall() {
         if (gatewayDown.get()) {
             throw new TransientException("payment gateway is temporarily unavailable (simulated)");
         }
