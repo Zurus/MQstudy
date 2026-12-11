@@ -23,6 +23,7 @@ partitions/keys/consumer groups, идемпотентность, saga, набл�
 | **12** | **Контракты событий: JSON Schema + локальный Schema Registry (аналог Confluent Schema Registry), валидация на producer'е и consumer'е, backward-совместимая эволюция (опциональное поле, новое значение enum, новая версия), несовместимые изменения — reject/DLT, контрактные тесты** | ✅ **завершён** |
 | **13** | **Exactly-once semantics и идемпотентный producer: idempotent producer (retry + дедупликация на брокере), transactional outbox (события агрегата — одна Kafka-транзакция), read_committed consumer, лаборатория delivery semantics (at-most-once / at-least-once / effectively-once / EOS in Kafka Streams), почему exactly-once не отменяет бизнес-идемпотентность** | ✅ **завершён** |
 | **14** | **Производительность, масштабирование, backpressure и защита зависимостей: нагрузочные сценарии 1 000/10 000 заказов, медленный consumer, несколько consumer'ов и партиций; метрики throughput/e2e latency/lag/DB pool; rate limiting (token bucket) + circuit breaker (fail fast, half-open probe) против retry-лавины; load-lab (6 сценариев) и E2E-тест 1000 заказов; почему больше партиций не всегда лучше, как не перегрузить БД** | ✅ **завершён** |
+| **15** | **Безопасность и отказоустойчивость брокеров: аутентификация (per-service пользователи, SASL/PLAIN), авторизация (Kafka ACL, RabbitMQ vhost + минимальные permissions), шифрование (TLS: SASL_SSL / AMQPS, анонимный доступ запрещён); 3 брокера Kafka (RF=3, min.insync.replicas=2, acks=all), RabbitMQ quorum queue (репликация + publisher confirms + поведение при потере узла); security-lab (IT + standalone-сценарии) и compose-профиль security** | ✅ **завершён** |
 
 Каждый этап — git-тег `stage-N`, независимо запускаемый, с зелёными тестами.
 
@@ -429,7 +430,8 @@ confirms, retry/DLQ, persistent-сообщения — закрыты этим �
 ```
 mq-study/
 ├── pom.xml                  # parent (Spring Boot 3.3, Testcontainers BOM)
-├── docker-compose.yml       # профили: postgres, rabbitmq, kafka (apache/kafka KRaft), observability
+├── docker-compose.yml       # профили: postgres, rabbitmq, kafka (apache/kafka KRaft),
+│                            #   observability, security (этап 15: 3×Kafka + 3×RabbitMQ)
 ├── scripts/                 # операторские сценарии (этапы 8E/10)
 │   ├── load-test.sh         #   нагрузочный сценарий (backpressure, 8E)
 │   └── incident.sh          #   финальный учебный инцидент (10)
@@ -441,8 +443,13 @@ mq-study/
 ├── infra/
 │   ├── postgres/init.sql    # создаёт paymentdb/inventorydb/auditdb (orderdb — через POSTGRES_DB)
 │   ├── kafka/kafka-view.sh  # «простой UI» Kafka: topics/partitions/offsets/groups/tail/send
-│   └── observability/       # Этап 9: prometheus.yml (scrape /actuator/prometheus всех сервисов)
-│                            #   + grafana/ (provisioning datasource + dashboard mq-observability)
+│   ├── observability/       # Этап 9: prometheus.yml (scrape /actuator/prometheus всех сервисов)
+│   │                        #   + grafana/ (provisioning datasource + dashboard mq-observability)
+│   └── security/            # Этап 15: certs/ (generate-certificates.sh → ca/server.p12/truststore.p12),
+│                            #   kafka/ (init-kafka.sh: топики RF=3 + ACL; client-producer.properties),
+│                            #   rabbitmq/ (rabbitmq-secure.conf: AMQP только по TLS;
+│                            #             cluster-rabbit.sh, init-rabbit.sh: vhost'ы, per-service
+│                            #             пользователи, минимальные permissions, quorum queue)
 ├── common/                  # общие контракты и инфраструктура сообщений:
 │   └── src/.../common/
 │       ├── (root)           #   события (OrderCreated/PaymentCompleted/OrderPaid/OrderCancelled/
@@ -513,7 +520,22 @@ mq-study/
 │                            #   ConsumerFaultSimulator (этап 6)
 ├── inventory-service/       # :8082 — резерв товаров (RabbitMQ topic, этап 4; Kafka saga, этап 8)
 ├── notification-service/    # :8083 — уведомления (RabbitMQ topic, полиглотовая очередь, этап 4)
-└── audit-service/           # :8084 — аудит (RabbitMQ fanout, этап 4)
+├── audit-service/           # :8084 — аудит (RabbitMQ fanout, этап 4)
+├── security-lab/            # Этап 15: безопасность и отказоустойчивость брокеров (standalone + IT)
+│   └── src/.../securitylab/
+│       ├── SecurityLabApplication + SecurityProperties (сценарий: kafka-secure / rabbit-secure / rabbit-quorum)
+│       └── lab/
+│           ├── SecurityConstants          # единственный источник правды: принципы, пароли, топология,
+│           │                              #   порты (IT + standalone + compose используют одно и то же)
+│           ├── kafka/KafkaSecurityDemo    #   standalone: SASL_SSL + ACL + RF=3/minISR/acks=all
+│           └── rabbit/RabbitSecurityDemo, RabbitQuorumDemo
+│                                          #   standalone: AMQPS + vhost/permissions + quorum queue
+└── (test) security-lab/src/test/...
+    ├── lab/certs/TlsKit           # генерация self-signed CA + сертификатов (Docker, на время IT)
+    ├── lab/kafka/SecureKafkaCluster  # 3 брокера KRaft (GenericContainer): SASL_SSL, ACL, stop/start брокера
+    ├── lab/rabbit/SecureRabbitCluster # 3 узла RabbitMQ (AMQPS, vhost, permissions, quorum, stop/start узла)
+    └── lab/{KafkaSecurity,RabbitSecurity,RabbitQuorum}IntegrationTest
+                                    #   без Docker — пропускаются (DockerCondition, как в load-lab)
 ```
 
 Каталоги `*/src/main/resources/db/migration/<модуль>/` — Flyway-миграции
@@ -4838,3 +4860,318 @@ redelivery / rate-limit / breaker).
   latency (p50/p95/p99), lag (peak/end), rate-limit wait, breaker
   state/rejected, DB pool — в `LoadIntegrationTest` и
   `LoadLabIntegrationTest` каждая метрика проверяется своим assert'ом.
+
+## Этап 15: безопасность и отказоустойчивость брокеров
+
+До этого этапа брокеры были «открытыми»: любой, кто добирается до
+`localhost:9092` / `localhost:5672`, — полный хозяин (чтение, запись,
+создание топиков/очередей, удаление). Для продакшена это неприемлемо.
+Этап закрывает ТРИ задачи безопасности и ДВЕ задачи отказоустойчивости:
+
+| Задача | Kafka | RabbitMQ |
+|---|---|---|
+| **Аутентификация** (кто ты) | SASL/PLAIN (имя+пароль по JAAS) | AMQP PLAIN (имя+пароль) |
+| **Авторизация** (что можно) | ACL (StandardAuthorizer) | vhost + permissions (configure/write/read) |
+| **Шифрование** (канал) | TLS (`SASL_SSL` на всех listener'ах) | AMQPS (`listeners.ssl.default=5671`, 5672 не поднят) |
+| **Отказоустойчивость данных** | 3 брокера, RF=3, `min.insync.replicas=2`, `acks=all` | quorum queue (Raft, реплики на 3 узлах, publisher confirms) |
+
+Все секреты, порты и топология — в `security-lab/.../lab/SecurityConstants.java`
+(один источник правды для IT, standalone-демо и compose-инфраструктуры).
+
+### 15.1 Три задачи безопасности — и почему они разные
+
+1. **Аутентификация** — «я утверждаю, что я X, докажи». Kafka: механизм
+   SASL/PLAIN (пользователь/пароль в JAAS-конфиге клиента и `KAFKA_*_SASL_JAAS_CONFIG`
+   брокера). RabbitMQ: AMQP-сообщение `open` с именем/паролем.
+2. **Авторизация** — «ты X, и вот что X может». Kafka: ACL — связки
+   (ресурс, принципал, операция, ALLOW/DENY). RabbitMQ: vhost (изоляция) +
+   permissions — три regexp'а (configure/write/read) на пользователя в vhost'е.
+3. **Шифрование** — «чтобы канал не читали». TLS поверх AMQP (AMQPS, 5671)
+   и TLS в составе `SASL_SSL` (SASL поверх TLS).
+
+**Ключевой принцип этапа: ПО ОДНОМУ принципу НА РОЛЬ** и минимальные права.
+В лаборатории — отдельный пользователь для каждой роли
+(`orders-producer`, `orders-consumer`, `payment-consumer`, ...), и никакого
+«общего app». Плюс специальный пользователь `intruder` — с Валидными
+credentials, но с НУЛЕМ прав: он демонстрирует, что
+**аутентификация ≠ авторизация** (войти получилось — сделать ничего нельзя).
+
+> **Важно про SASL/PLAIN**: сам по себе механизм PLAIN НЕ шифрует
+> (имя/пароль передаются «как есть» в рамках SASL-обмена). Он безопасен
+> только в составе TLS — поэтому все listener'ах `SASL_SSL`, а не `SASL`.
+> (Сильные механизмы — SCRAM-SHA-512, OAuthBearer — шифруют/подписывают
+> сами, но для учебной лаборатории PLAIN+TLS — нормальный и понятный выбор.)
+
+### 15.2 Kafka: три listener'а, три роли
+
+```
+                CONTROLLER://kafka-N:9093   SSL        KRaft-кворум (broker↔controller)
+брокер kafka-N  INTERNAL://kafka-N:9094     SASL_SSL   межброкерный (репликация, admin внутри сети)
+                EXTERNAL://localhost:1909N  SASL_SSL   клиенты с хоста
+```
+
+- **CONTROLLER** — KRaft-кворум из 3 voters (1@kafka-1:9093, 2@kafka-2:9093,
+  3@kafka-3:9093); протокол SSL (TLS), межброкерные credentials не нужны —
+  кворум защищён самим TLS и сетью.
+- **INTERNAL** — межброкерный (репликация) + admin-инструменты внутри
+  docker-сети: `KAFKA_INTER_BROKER_LISTENER_NAME=INTERNAL`; SASL-пользователи
+  — только `kafka-internal` (репликация) и `admin`.
+- **EXTERNAL** — наружу (хост: 19091/19092/19093); в JAAS-конфиге этого
+  listener'а — клиентские принципалы: `admin`, `orders-producer`,
+  `orders-consumer`, `payments-consumer`, `intruder`.
+
+JAAS-строка PLAIN — просто список `user_X="password"` на listener:
+
+```
+KAFKA_LISTENER_NAME_EXTERNAL_SASL_JAAS_CONFIG=
+  org.apache.kafka.common.security.plain.PlainLoginModule required \
+  user_admin="admin-pass" user_orders-producer="orders-producer-pass" ... ;
+```
+
+Авторизация — **StandardAuthorizer** (`KAFKA_AUTHORIZER_CLASS_NAME`);
+«суперы» — только `User:admin` и `User:kafka-internal`
+(`KAFKA_SUPER_USERS`). Все остальные — строго по ACL.
+
+Конфиг клиента (пример `infra/security/kafka/client-producer.properties`):
+
+```
+security.protocol=SASL_SSL
+sasl.mechanism=PLAIN
+sasl.jaas.config=...PlainLoginModule required username="orders-producer" password=...;
+ssl.truststore.location=infra/security/certs/truststore.p12   # наш CA
+ssl.endpoint.identification.algorithm=https                   # проверка SAN
+```
+
+### 15.3 Kafka ACL: минимальные права на принципал
+
+`AclBinding` = ровно ОДНА связка (ресурс, принципал, операция, ALLOW),
+поэтому каждая операция — отдельная строка ACL. Минимальный набор
+(создаётся `init-kafka.sh` / `SecureKafkaCluster.baseAcls()`):
+
+| Принципал | Ресурс | Операции | Зачем |
+|---|---|---|---|
+| `admin` | (весь кластер) | — | super-user: управление топиками/ACL |
+| `kafka-internal` | (весь кластер) | — | super: межброкерное воспроизводство/управление |
+| `orders-producer` | `orders.events` (TOPIC, LITERAL) | `Write`, `Describe` | писать в СВОЙ топик |
+| `orders-consumer` | `orders.events` | `Read`, `Describe` | читать СВОЙ топик |
+| `orders-consumer` | группа `orders-consumer-group` | `Read` (fetch offsets), `Write` (commit offsets) | работать consumer group'ом |
+| `orders-consumer` | `__consumer_offsets` | `Read`, `Write` | хранить offsets |
+| `payments-consumer` | `payments.events` + своя группа + `__consumer_offsets` | то же | симметрично |
+| `intruder` | — | — | **ничего**: любой доступ → `TopicAuthorizationException` |
+
+Нюансы, которые ловят именно ACL-проверки (покрыто тестами):
+
+- **producer без `Describe`** не узнаёт метаданные топика и не может
+  опубликовать; **consumer без прав на группу** может читать топик,
+  но `commitSync()` упадёт (права на группы — отдельные ACL);
+- **`__consumer_offsets`** — это тоже топик, и на него нужны ACL
+  (Read=получить offsets, Write=записать offsets);
+- `Describe` отдельно от `Write` — producer видит метаданные, но не пишет;
+- без ACL на топик `describeTopics`/`fetch` отклоняются с
+  `TopicAuthorizationException` — это и есть «неавторизованный доступ
+  отклонён» из ТЗ.
+
+### 15.4 RabbitMQ: vhost + per-service пользователи + минимальные permissions
+
+Изоляция — по **vhost'ам**: `orders` и `payments`. Права — в рамках vhost'а:
+
+| Пользователь | vhost | configure | write | read | Что может |
+|---|---|---|---|---|---|
+| `order-producer` | orders | `^orders\.exchange$` | `^orders\.exchange$` | `^$` | только publish в СВОЙ exchange |
+| `order-consumer` | orders | `^$` | `^$` | `^orders\.events\.q$` | только consume СВОЮ очередь |
+| `payment-consumer` | payments | `^$` | `^$` | `^payments\.events\.q$` | только consume СВОЮ очередь |
+| `intruder` | orders | `^$` | `^$` | `^$` | **ничего** (но войти может!) |
+| `bootstrap-admin` | — | administrator | — | — | только управление (Management API) |
+
+- **Три regexp'а** — configure (объявлять exchange/queue/binding),
+  write (publish в exchange), read (declare/consume queue). `^$` — «ничего».
+- **Анонимный доступ запрещён**: пользователь `guest` (единственный, кто
+  мог бы ходить без пароля в локальной сети) УДАЛЯЕТСЯ
+  (`rabbitmqctl delete_user guest`). Соединение без валидных
+  credentials → `ACCESS_REFUSED` (316) ещё на этапе `open`.
+- **Только TLS**: в `rabbitmq-secure.conf` есть только
+  `listeners.ssl.default = 5671` — обычного TCP 5672 брокер вообще не
+  открывает. `ssl_options.verify = verify_peer` +
+  `fail_if_no_peer_cert = false` — клиент обязан представить сертификат
+  (one-way TLS: сервер требует клиентский сертификат, но не из своего CA —
+  достаточно, чтобы сертификат был; для mTLS — `true` + клиентский ключ).
+  Клиент проверяет SAN сервера (localhost/rmq-N в сертификате).
+- Отказ приходит как **`ACCESS_REFUSED` (reply code 403)** в
+  `channel.close` / `connection.close` (AMQP-семантика: отказ — это закрытие
+  с кодом 403, а не отдельный класс исключения).
+
+### 15.5 Отказоустойчивость Kafka: 3 брокера, RF=3, min.insync.replicas=2, acks=all
+
+**Почему 3**: большинство (quorum) = 2. С 3 узлами и большинством 2
+кластер переживает падение любого ОДНОГО узла.
+
+| Параметр | Значение | Смысл |
+|---|---|---|
+| `replication.factor` | 3 | у каждого топика 3 реплики (по одной на каждом брокере) |
+| `min.insync.replicas` | 2 | запись «валидна» только если её приняли ≥2 реплик из ISR |
+| `acks` (producer) | `all` | producer получает ack только когда сообщение записано в ISR, и его размер ≥ `min.insync.replicas` |
+
+Три гарантии, которые складываются:
+
+1. **`acks=all`** — producer не считает сообщение «отправленным», пока
+   брокер не подтвердит запись в ISR. Producer НЕ теряет сообщение
+   «тихо» — он либо получает ack, либо ошибку (и retry'ит).
+2. **`min.insync.replicas=2`** — если в ISR меньше 2 реплик (например,
+   упали 2 брокера), брокер ОТКАЗЫВАЕТ в записи
+   (`NotEnoughReplicasException`) — лучше явная ошибка, чем «записали
+   на одну реплику и потеряли».
+3. **RF=3** — при живом большинстве (≥2) у записанного сообщения всегда
+   есть ≥2 копии: падение любого одного брокера не теряет данные.
+
+Поведение (покрыто тестами):
+
+- **1 брокер упал** (осталось 2 = большинство): ISR=2 ≥ minISR=2,
+  `acks=all` работает, запись и чтение идут — данные не теряются;
+- **2 брокера упали** (остался 1): ISR=1 < minISR=2 → `acks=all` получает
+  `NotEnoughReplicasException`; после возврата брокеров ISR растёт
+  обратно и запись снова возможна. Чтение с оставшейся реплики при этом
+  работает (consumer видит уже записанное).
+
+> `acks=all` + `min.insync.replicas=2` — это «не потерять деньги»
+> для producer'а. Для полного exactly-once ещё нужны идемпотентность
+> и транзакции producer'а — это этап 13.
+
+### 15.6 Quorum queue (RabbitMQ): Raft-репликация + publisher confirms
+
+Обычная (classic) очередь живёт на ОДНОМ узле: узел упал — очередь
+(и недоставленные сообщения) недоступна, пока узел не вернётся. **Quorum
+queue** (`x-queue-type=quorum`) — реплицированная очередь на Raft:
+
+- сообщение попадает в очередь только после **commit-а большинством
+  реплик** (в кластере из 3 — на 2+ узлах);
+- каждый узел хранит полный журнал (log) сообщений; consumer читает
+  со СВОЕЙ реплики;
+- узел, вернувшийся после простоя, **догоняет** журнал по Raft
+  (реплицируется от живого узла);
+- **publisher confirm** в quorum queue = «сообщение закоммичено
+  большинством», а не «принято одним узлом» — confirm здесь сильнее.
+
+В лаборатории `orders.events.q` — quorum (3 реплики), `payments.events.q`
+— classic (намеренный контраст: classic быстрее и проще, но не реплицируется).
+
+Поведение (покрыто тестами):
+
+- очередь видит `replicas=3` и `type=quorum` (Management API);
+- publisher confirms подтверждают сообщения (закоммичены большинством);
+- **1 узел упал**: оставшиеся 2 = большинство — publish+confirm и consume
+  продолжаются; поднятый узел возвращается в кластер и догоняет журнал;
+  подтверждённые ДО падения сообщения consumer получает (они были на 2+ узлах).
+
+### 15.7 Как проверить
+
+**IT-тесты (Testcontainers, Docker обязателен; без Docker — пропускаются
+через `DockerCondition`, как в load-lab)**:
+
+```
+mvn -pl security-lab test
+```
+
+| Тест | Что доказывает |
+|---|---|
+| `KafkaSecurityIntegrationTest.intruderCannotPublishToAllowedTopic` | валидные credentials + 0 ACL → `TopicAuthorizationException` |
+| `KafkaSecurityIntegrationTest.intruderCannotReadAllowedTopic` | то же для чтения/describeTopics |
+| `KafkaSecurityIntegrationTest.producerCanPublishOnlyToAllowedTopic` | 5 событий в `orders.events` (acks=all) → OK; в `payments.events` → отказ |
+| `KafkaSecurityIntegrationTest.consumerCanReadOnlyAllowedTopic` | consumer читает 5, `commitSync` OK (групповые ACL); чужой топик/группа → ничего |
+| `KafkaSecurityIntegrationTest.acksAllSurvivesBrokerShutdown` | RF=3: 1 брокер down — `acks=all` продолжает доставлять |
+| `KafkaSecurityIntegrationTest.minInsyncReplicasRejectsWritesWhenMajorityLost` | 2 брокера down → `NotEnoughReplicasException`; restore → запись снова OK |
+| `RabbitSecurityIntegrationTest.tlsConnectionWorks` | AMQPS-handshake проходит (TLS на 5671) |
+| `RabbitSecurityIntegrationTest.anonymousAccessIsDisabled` | guest/guest → `ACCESS_REFUSED` (гость удалён) |
+| `RabbitSecurityIntegrationTest.crossVhostAccessIsRefused` | user из `orders` не читает очередь из `payments` (vhost-изоляция) |
+| `RabbitSecurityIntegrationTest.producerCanWriteButNotRead` | publish OK; consume своей очереди → отказ (read=`^$`) |
+| `RabbitSecurityIntegrationTest.consumerCanReadButNotWrite` | consume OK; publish → отказ (write=`^$`) |
+| `RabbitSecurityIntegrationTest.intruderWithEmptyPermissionsCannotWriteOrRead` | валидный user с нулём прав — всё отклоняется |
+| `RabbitQuorumIntegrationTest.quorumQueueHasReplicasOnAllNodes` | `orders.events.q` — quorum, replicas=3 |
+| `RabbitQuorumIntegrationTest.publisherConfirmsDeliveredToRaftGroup` | confirm = закоммичено большинством |
+| `RabbitQuorumIntegrationTest.confirmedMessagesSurviveNodeShutdown` | подтверждённые сообщения переживают падение узла |
+
+**Standalone-сценарии** (модуль `security-lab`, против compose-профиля
+`security`; нужен Docker + сгенерированные сертификаты):
+
+```bash
+# 1) сертификаты (self-signed CA + server.p12 + truststore.p12)
+bash infra/security/certs/generate-certificates.sh
+
+# 2) кластеры: 3×Kafka (KRaft, SASL_SSL) + 3×RabbitMQ (AMQPS)
+docker compose --profile security up -d
+
+# 3) кластер RabbitMQ + безопасность + топология (один раз)
+docker compose --profile security exec rabbitmq-secure-2 /opt/rabbitmq/cluster-rabbit.sh
+docker compose --profile security exec rabbitmq-secure-3 /opt/rabbitmq/cluster-rabbit.sh
+docker compose --profile security exec rabbitmq-secure-1 /opt/rabbitmq/init-rabbit.sh
+
+# 4) топики + ACL в Kafka (один раз)
+bash infra/security/kafka/init-kafka.sh
+
+# 5) сценарии (по одному, каждый поднимает свой сценарий на готовом кластере)
+mvn -pl security-lab spring-boot:run -Dspring-boot.run.arguments="--app.security.scenario=kafka-secure"
+mvn -pl security-lab spring-boot:run -Dspring-boot.run.arguments="--app.security.scenario=rabbit-secure"
+mvn -pl security-lab spring-boot:run -Dspring-boot.run.arguments="--app.security.scenario=rabbit-quorum"
+```
+
+Каждый сценарий печатает пронумерованные проверки (1, 2, 3 ...) и бросает
+`IllegalStateException` на первом провале — «красный флаг» виден сразу.
+
+**CLI-проверка Kafka** (руками, хост):
+
+```bash
+bin/kafka-console-producer.sh --bootstrap-server localhost:19091 \
+  --producer.config infra/security/kafka/client-producer.properties \
+  --topic orders.events
+# (принципал orders-producer: Write+Describe на orders.events)
+# в payments.events тот же конфиг получит TopicAuthorizationException
+```
+
+### 15.8 Оставшиеся риски (безопасность — не «включил и забыл»)
+
+Даже с включённой безопасностью остаются риски. Их важно понимать:
+
+1. **Self-signed CA** — «доверяем тому, что сделали сами». Если украдут
+   CA-ключ (`ca.key`), злоумышленник выпустит сертификат, который все
+   клиенты примут. Для продакшена — внешний CA (Let's Encrypt, cert-manager,
+   Vault), ротация ключей, mTLS.
+2. **Credentials в окружении/JAAS** — пароли лежат в `env` контейнера,
+   в compose-файле, в JAAS-строке. Компрометация одного сервиса = компроматация
+   его principle. Митигция (этап): ПО ОДНОМУ пользователь НА РОЛЬ + минимальные
+   права — украденный `orders-producer` не прочитает `payments.events`. Для
+   продакшена — Vault/KMS, ротация, короткие TTL.
+3. **TLS не защищает данные на диске** — volume'ы брокеров не зашифрованы.
+   Украсть диск (или бэкап) = украсть сообщения. Для продакшена —
+   encryption at rest (EBS/KMS, LUKS).
+4. **Скомпрометированный брокер** — если взломали САМ брокер, TLS/ACL
+   не помогут: злоумышленник видит всё. Митигция — изоляция сети, hardening,
+   least privilege у ОС-пользователя брокера, аудит.
+5. **Дрейф конфигурации** — кто-то откроет 5672, уберёт authorizer, добавит
+   super-user. Митигция — конфигурация как код (compose/infra в репо),
+   code review, мониторинг (метрики/алерты на смену конфига).
+6. **Доступность ≠ безопасность** — quorum (2/3) и minISR=2 жертуют
+   доступностью ради целостности: при потере большинства кластер
+   «не мёртв, но не пишет». Это осознанный trade-off (лучше явная ошибка,
+   чем потеря данных). Полное расслоение сети может оставить большинство
+   без меньшинства (и наоборот).
+7. **Classic queue в `payments`** — намеренный контраст: `payments.events.q`
+   не реплицируется (обычная очередь). Это упрощение/контраст; в продакшене
+   все важные очереди — quorum.
+8. **SASL/PLAIN без TLS небезопасен** — повторим ещё раз: сам механизм не
+   шифрует. Безопасен только в `SASL_SSL`. Сильные механизмы (SCRAM-SHA-512,
+   OAuthBearer) шифруют/подписывают сами — но PLAIN+TLS для учебной
+   лаборатории нормальный выбор.
+
+### 15.9 Итог этапа
+
+- **Аутентификация**: per-service пользователи/принципалы (по одному на роль),
+  SASL/PLAIN (Kafka) и AMQP PLAIN (RabbitMQ). Анонимный доступ (guest) удалён.
+- **Авторизация**: Kafka ACL (минимальные операции на топик/группу/offsets) и
+  RabbitMQ vhost + permissions (три regexp'а). `intruder` доказывает: войти ≠ сделать.
+- **Шифрование**: TLS на всех listener'ах (Kafka `SASL_SSL` ×3; RabbitMQ AMQPS, 5672 не поднят).
+- **Отказоустойчивость Kafka**: 3 брокера, RF=3, `min.insync.replicas=2`, `acks=all`
+  → 1 узел down = данные и запись в порядке; 2 down = явная ошибка, не потеря.
+- **Quorum queue**: Raft-репликация (3 реплики) + publisher confirms (commit
+  большинством); подтверждённые сообщения переживают падение узла, узел догоняет журнал.
+- **Оставшиеся риски**: self-signed CA, credentials в env, данные на диске,
+  скомпрометированный брокер, дрейф конфигурации, trade-off доступность/целостность.
+

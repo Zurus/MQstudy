@@ -31,6 +31,10 @@
         <!-- Этап 14: нагрузочная лаборатория (throughput/latency/lag, backpressure,
              rate limiting, circuit breaker) -->
         <module>load-lab</module>
+        <!-- Этап 15: безопасность брокеров (TLS, SASL/PLAIN, ACL, per-service users)
+             и отказоустойчивость (Kafka: 3 брокера, RF=3, min.insync.replicas=2,
+             acks=all; RabbitMQ: quorum queue, publisher confirms) -->
+        <module>security-lab</module>
     </modules>
 
     <properties>

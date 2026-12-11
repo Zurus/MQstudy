@@ -1,0 +1,5 @@
+# Сгенерированные сертификаты НЕ коммитить:
+#   bash infra/security/certs/generate-certificates.sh
+*
+!.gitignore
+!generate-certificates.sh

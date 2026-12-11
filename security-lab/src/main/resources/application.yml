@@ -1,0 +1,35 @@
+# Этап 15: лаборатория безопасности и отказоустойчивости
+#
+# Сценарии (standalone, против compose-профиля security):
+#   mvn -pl security-lab spring-boot:run --scenario kafka-secure
+#   mvn -pl security-lab spring-boot:run --scenario rabbit-secure
+#   mvn -pl security-lab spring-boot:run --scenario rabbit-quorum
+
+spring:
+  application:
+    name: security-lab
+
+logging:
+  level:
+    com.example.mq.securitylab: INFO
+    # Kafka-логин/метаданные — без DEBUG (в логах будут credentials в JAAS)
+    org.apache.kafka: WARN
+    com.rabbitmq: WARN
+
+app:
+  security:
+    # kafka-secure | rabbit-secure | rabbit-quorum
+    scenario: kafka-secure
+    kafka:
+      # EXTERNAL-listener'ы трёх брокеров (фиксированные порты хоста)
+      bootstrap: localhost:19091,localhost:19092,localhost:19093
+    rabbit:
+      host: localhost
+      # наружный amqps-порт узла rmq-1 (compose: 15671:5671)
+      amqps-port: 15671
+      # наружный Management API узла rmq-1 (compose: 15672:15672)
+      mgmt-port: 15672
+    certs:
+      # truststore (CA) из infra/security/certs — см. scripts/infra README-блок
+      truststore-path: infra/security/certs/truststore.p12
+      store-password: changeit
