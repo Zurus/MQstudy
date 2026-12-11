@@ -1,0 +1,50 @@
+spring:
+  application:
+    name: analytics-service
+  jackson:
+    serialization:
+      # Instant в JSON — ISO-8601 (не epoch) — единообразно со всем проектом
+      write-dates-as-timestamps: false
+
+server:
+  port: 8090
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  metrics:
+    tags:
+      application: analytics-service
+
+# ---------- Этап 16: Kafka Streams ----------
+app:
+  streams:
+    # application.id: consumer group + prefix transactional id (exactly-once)
+    application-id: analytics-streams
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    # state-dir: RocksDB + checkpoint'ы. Вычистить (не трогая consumer group
+    # и changelog) = сценарий «recovery из changelog»
+    state-dir: ${ANALYTICS_STATE_DIR:data/analytics-streams}
+    # commit interval: как часто Streams пишет состояние (changelog + offsets)
+    commit-interval-ms: ${ANALYTICS_COMMIT_INTERVAL_MS:3000}
+    stream-threads: 1
+    # exactly_once_v2 — дубли доставки не дают двойного учёта (этап 13)
+    processing-guarantee: exactly_once_v2
+    # входы (те же топики, что у order/payment сервисов)
+    input-orders-topic: orders.events
+    input-payments-topic: payments.events
+    # выходы: analytics.product.stats, analytics.status.counts,
+    #         analytics.paid.total, analytics.order.windows, analytics.late
+    output-topic-prefix: analytics.
+    # оконные агрегаты: окно 60 c, grace 5 c
+    window-size-ms: 60000
+    window-grace-ms: 5000
+    # late-проверка (lookup-join с watermark по товару): grace 5 мин
+    late-grace-ms: 300000
+
+logging:
+  level:
+    root: INFO
+    org.apache.kafka.streams: INFO

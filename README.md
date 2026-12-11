@@ -24,6 +24,7 @@ partitions/keys/consumer groups, идемпотентность, saga, набл�
 | **13** | **Exactly-once semantics и идемпотентный producer: idempotent producer (retry + дедупликация на брокере), transactional outbox (события агрегата — одна Kafka-транзакция), read_committed consumer, лаборатория delivery semantics (at-most-once / at-least-once / effectively-once / EOS in Kafka Streams), почему exactly-once не отменяет бизнес-идемпотентность** | ✅ **завершён** |
 | **14** | **Производительность, масштабирование, backpressure и защита зависимостей: нагрузочные сценарии 1 000/10 000 заказов, медленный consumer, несколько consumer'ов и партиций; метрики throughput/e2e latency/lag/DB pool; rate limiting (token bucket) + circuit breaker (fail fast, half-open probe) против retry-лавины; load-lab (6 сценариев) и E2E-тест 1000 заказов; почему больше партиций не всегда лучше, как не перегрузить БД** | ✅ **завершён** |
 | **15** | **Безопасность и отказоустойчивость брокеров: аутентификация (per-service пользователи, SASL/PLAIN), авторизация (Kafka ACL, RabbitMQ vhost + минимальные permissions), шифрование (TLS: SASL_SSL / AMQPS, анонимный доступ запрещён); 3 брокера Kafka (RF=3, min.insync.replicas=2, acks=all), RabbitMQ quorum queue (репликация + publisher confirms + поведение при потере узла); security-lab (IT + standalone-сценарии) и compose-профиль security** | ✅ **завершён** |
+| **16** | **Kafka Streams: stateful-обработка (analytics-service): topology (source → parse → stateful-агрегаты → sink), RocksDB state stores + changelog-топики (KIP-217), оконная агрегация + per-product watermark (late → analytics.late), exactly-once (EOS v2), replay и восстановление state; метрики (input/output rate, late, e2e latency, size state, commit interval); когда Streams не нужен** | ✅ **завершён** |
 
 Каждый этап — git-тег `stage-N`, независимо запускаемый, с зелёными тестами.
 
@@ -530,6 +531,18 @@ mq-study/
 │           ├── kafka/KafkaSecurityDemo    #   standalone: SASL_SSL + ACL + RF=3/minISR/acks=all
 │           └── rabbit/RabbitSecurityDemo, RabbitQuorumDemo
 │                                          #   standalone: AMQPS + vhost/permissions + quorum queue
+├── analytics-service/       # :8090 — Этап 16: Kafka Streams (stateful-обработка, realtime-аналитика)
+│   └── src/.../analytics/
+│       ├── AnalyticsServiceApplication + AnalyticsProperties
+│       ├── api/AnalyticsController        # /health, /topology, /state, /metrics, POST /replay
+│       └── streams/
+│           ├── AnalyticsTopology          # KStream/KTable: counts, sums, windows, watermark, late
+│           ├── AnalyticsTopics            # имена outgoing-топиков (analytics.*) + store names + changelog
+│           ├── EventView, JsonSerde       # parse envelope → view; JSON-serde (не роняет поток)
+│           ├── LateCheck                  # чистая логика late-отсечки (per-product watermark + grace)
+│           ├── EnvelopeTimestampExtractor # event-time из occurredAt (иначе partition timestamp)
+│           ├── StreamsManager             # start/stop/replay (offsets→earliest + stateDir wipe), state snapshot
+│           └── StreamsMetrics(+)State     # input/output rate, late, e2e latency, state size, commit interval
 └── (test) security-lab/src/test/...
     ├── lab/certs/TlsKit           # генерация self-signed CA + сертификатов (Docker, на время IT)
     ├── lab/kafka/SecureKafkaCluster  # 3 брокера KRaft (GenericContainer): SASL_SSL, ACL, stop/start брокера
@@ -5174,4 +5187,265 @@ bin/kafka-console-producer.sh --bootstrap-server localhost:19091 \
   большинством); подтверждённые сообщения переживают падение узла, узел догоняет журнал.
 - **Оставшиеся риски**: self-signed CA, credentials в env, данные на диске,
   скомпрометированный брокер, дрейф конфигурации, trade-off доступность/целостность.
+
+## Этап 16: Kafka Streams — stateful-обработка (analytics-service)
+
+Все этапы 1–15 — это **producer/consumer-модель**: приложение читает события,
+делает что-то в БД и пишет результат дальше. Этап 16 добавляет вторую модель —
+**Kafka Streams**: потоковая обработка, где состояние (счётчики, суммы,
+окна) живёт ВНУТРИ приложения в state store (RocksDB), а результат — отдельный
+поток данных в Kafka.
+
+`analytics-service` (порт **8090**) читает `orders.events` и `payments.events`
+и считает аналитику в реальном времени:
+
+| Агрегат | Тип | Результат |
+|---|---|---|
+| заказы по товарам | count | `orderCount` per product |
+| заказы по статусам | count | CREATED / PAID / CONFIRMED / FAILED |
+| суммарная оплаченная сумма | sum | `TOTAL = Σ PaymentCompleted.amount` |
+| по товарам: оплаченных и сумма | count+sum | `paidCount`, `paidTotal` per product |
+| окна заказов по товарам | **windowed** count | `orderCount` per (product, окно 60s) |
+| late-события | side output | в `analytics.late` (оригинальный JSON) |
+
+### 16.1 Kafka Streams vs обычный consumer: когда что нужно
+
+| | Обычный consumer (этапы 2–15) | Kafka Streams (этап 16) |
+|---|---|---|
+| Состояние | В БД (PostgreSQL) | В local state store (RocksDB) + changelog в Kafka |
+| Результат | Запись в БД (+ outbox-событие) | Новое Kafka-событие (поток → поток) |
+| Граница состоятельности | Транзакция БД (outbox) | Kafka-транзакция (EOS v2) |
+| Скорость | Ограничена БД (queries, pool) | Память + disk-local, миллисекунды |
+| Реагирование | Секунды (обратный путь в БД) | Миллисекунды (streaming) |
+| Когда нужно | БИЗНЕС-состояние: заказы, платежи, инвентарь | REALTIME-аналитика, CTE, агрегаты, alerting, enrichment |
+
+**Ключевой принцип**: Kafka Streams НЕ заменяет БД-сервисы — они дополняют.
+Заказ/платёж по-прежнему живут в PostgreSQL (источник истины). Streams — это
+**вторичный, производный** вид данных (статистика), который можно пересчитать
+с нуля из топиков в любой момент.
+
+### 16.2 Topology
+
+```
+orders.events ──┬─► [parse+peek] ─► KStream<EventView>
+                │      ├─► watermark per product (KTable reduce max, store orders-event-time)
+                │      │        └─ join (stream-table) ─► late-отсечка (grace 5s)
+                │      │             ├─ late ──► analytics.late
+                │      │             └─ fresh ─┬─► orderCount per product (KTable reduce +1)
+                │      │                       ├─► statusCounts per status (KTable reduce +1)
+                │      │                       └─► windowed (tumbling 60s) reduce +1 ─► analytics.order.windows
+                │      └─► [join orderCount + paidTotal + paidCount] ─► product-stats (final store)
+                │                                                        └─► analytics.product.stats
+payments.events ─► [parse+peek] ─► PaymentCompleted ─┬─► paidTotal (KTable aggregate +, store paid-total)
+                │                                     ├─► paidCount per product (KTable reduce +1)
+                │                                     └─► paidTotal per product (KTable aggregate +)
+                │
+paid.total (TOTAL) ─► analytics.paid.total
+```
+
+Реализация — `AnalyticsTopology`: KStream/KTable, `groupByKey`, `reduce`,
+`aggregate`, `join` (KStream-KTable для watermark, KTable-KTable inner-join
+для финальной таблицы), tumbling window. Имя приложения = `applicationId`
+(`app.streams.application-id`, по умолчанию `mq-analytics`): оно участвует в
+именах consumer group и changelog-топиков.
+
+### 16.3 State store и changelog (KIP-217)
+
+State store — это **локальный RocksDB-файл** (`app.streams.state-dir`, по
+умолчанию `data/analytics-streams`) на диске узла Streams. Каждый mutation
+(+/изменение/удаление записи) дублируется в **changelog-топик** Kafka —
+`<applicationId>-<store>-changelog` (например, `mq-analytics-product-order-counts-changelog`).
+
+Зачем это нужно:
+
+1. **Recovery**: stateDir стёрт (узел умер, диск сгорел) → Streams пересоздаёт
+   store, читая changelog-топик от начала. Данные не теряются — они в Kafka.
+2. **Rebalance**: при переносе задачи (partition → другой поток/узел) состояние
+   восстанавливается из changelog на новом месте.
+3. **External read**: любой потребитель (в т.ч. другой сервис) может читать
+   changelog как обычный Kafka-топик и получать CDC-поток изменений состояния.
+
+Queryable store: запущенный Streams позволяет читать своё состояние напрямую
+(`KafkaStreams.store(StoreQueryParameters...)`) — так работает `GET /state`
+analytics-service и IT-тесты. В этой версии API queryable stores возвращают
+сырые байты — декодируем сами.
+
+### 16.4 Windowing и late events
+
+**Окна** (`tumbling 60s`, grace 5s): агрегаты, «сгруппированные по времени».
+Окно `[t0, t0+60s)` закрывается, когда watermark оконного store (максимум
+event-time по партиции) проходит `конец окна + grace`. Записи окна —
+`OrderWindowStat{productId, startMs, endMs, orderCount}` в
+`analytics.order.windows` (key = productId, window в JSON).
+
+**Late events**: окно без grace закрывается сразу после `endMs` — и тогда
+«опоздавшее» событие (event-time в прошлом) попадает в уже закрытое окно.
+Мы делаем жёстче и **до окон**: у каждого товара свой **watermark**
+(`max(eventTime)` по событиям этого товара, store `orders-event-time`).
+Событие LATE, если `eventTime + grace < watermark(productId)` (grace 5s —
+допускаем небольшую «рассинхронизацию» event-time между партициями).
+
+Почему per-product, а не глобальный watermark? Глобальный max по всем товарам
+был бы жесток: медленный поток событий по товару X (например, события X идут
+через другую, задерживающуюся систему) «заблокировал бы» все остальные товары.
+Per-product watermark изолирует задержки.
+
+Логика late-отсечки — в чистом классе `LateCheck` (покрывается юнит-тестами без
+Kafka): first/freshest/within-grace/beyond-grace/zero-grace/future.
+
+Late-событие уезжает в **`analytics.late`** (оригинальный JSON, key = orderId),
+и НЕ попадает в агрегаты: его «окно» уже закрыто, пересчитывать итог
+ретроспективно — значит ломать гарантию «закрытое окно заморожено».
+
+**Важно про timestamp extraction**: Kafka Streams по умолчанию использует
+`record.timestamp()` (time-время записи в топик). Для event-time semantics
+нужен `TimestampExtractor` — мы читаем `occurredAt` из envelope
+(`EnvelopeTimestampExtractor`), а если он нет — fallback на partition timestamp.
+
+### 16.5 Exactly-once (EOS v2)
+
+`processing.guarantee = exactly_once_v2` (default). Что это даёт:
+
+- Каждый `commitIntervalMs` (500ms) Streams **открывает и коммитит Kafka-
+  транзакцию**: все outgoing-записи (статистика) + changelog-записи +
+  consumer offsets — **в одной транзакции, атомарно**.
+- Потребители outgoing-топиков с `isolation.level=read_committed` видят либо
+  ВСЁ изменение состояния, либо НИЧЕГО (нет «половинчатой» статистики).
+- При рестарте после crash: offsets откатываются на последний committed
+  point, state store — на последнюю committed-версию (changelog от той же
+  точки) → **состояние и offsets согласованы**, пересчёт идемпотентный
+  (count/sum ассоциативны и коммутативны).
+
+Почему это работает именно с count/sum? Сложение счётчиков **ассоциативно** и
+**коммутативно**: порядок и количество повторов (в пределах одного commit
+boundary) не влияют на результат. Если бы агрегат был `min`/`max` по времени
+или «последнее значение» — replay ломал бы его (потому что replay
+перечитывает ВСЕ сообщения, включая «старые», а не только новые).
+
+### 16.6 Replay и восстановление state
+
+**Replay** — пересчитать статистику с нуля из всех событий: `POST /replay`.
+
+Шаги (в `StreamsManager.replay()`):
+1. Stop Streams (закоммитить offsets, закрыть state stores).
+2. `Admin.listOffsets(earliest)` + `Admin.alterConsumerGroupOffsets` →
+   offsets consumer group = 0 (начало топика).
+3. Удалить stateDir (RocksDB-файлы).
+4. Стартовать Streams заново: он прочитает ВСЕ события с начала и пересчитает
+   state stores с нуля.
+
+Результат: **те же значения, что до replay** (не «смазанные»/удвоенные) —
+потому что агрегаты count/sum идемпотентны к повторному пересчёту. Это
+главное отличие от «просто докинуть события»: Streams не накапливает,
+а пересчитывает.
+
+**Recovery** — stateDir стёрт (сбой), но offsets и changelog в Kafka:
+`stop → rm -rf stateDir → start`. Streams восстановит каждый store,
+прочитав его changelog-топик от начала (KIP-217). Статистика НЕ теряется,
+потому что changelog содержит ВСЕ mutation'ы с начала жизни приложения.
+Это и есть главная разница Streams vs «state в БД»: здесь БД (RocksDB) —
+кэш, Kafka (changelog) — источник истины.
+
+**Когда что использовать**:
+- **Replay** — когда источник истины (события в Kafka) изменился: исправлены
+  старые события, добавлены новые (например, «был потерянный батч»), или
+  логика агрегации поменялась (новая версия topology).
+- **Recovery** — автоматический процесс (Streams сам делает при старте), если
+  stateDir потерялся. Отдельным действием не нужен, но полезно понимать.
+
+### 16.7 Метрики
+
+`/actuator/prometheus` (порт 8090) exposes стандартные Kafka Streams metrics
+(`stream-task-*`, `rocksdb-impl-estimate-num-entries` и т.д.) + собственные
+агрегаторы (на `StreamsMetrics`/`StreamsMetricsState`):
+
+| Метрика | Что меряем |
+|---|---|
+| `app.streams.input.rate` / `.total` | Входящие msg/s и total (peek до parse — даже битые) |
+| `app.streams.output.rate` / `.total` | Исходящие msg/s (статистика) |
+| `app.streams.late.total` | Late-события (ушли в analytics.late) |
+| `app.streams.e2e.latency` | От `occurredAt` (event-time) до обработки (timer) |
+| `app.streams.state.entries` | Размер state store (записи в RocksDB, по store) |
+| `app.streams.commit.interval.ms` | Среднее время между commit'ами (из growth changelog-offset'ов) |
+
+Commit interval меряем так: каждый тик (1s) сэмплируем latest offsets трёх
+changelog-топиков (product-stats-final, order-status-counts, paid-total) и
+суммируем. Рост суммы = «commit произошёл, и он что-то изменил».
+
+### 16.8 API
+
+| Endpoint | Что делает |
+|---|---|
+| `GET /health` | `UP/DOWN`, threads, stateDir, processing.guarantee |
+| `GET /topology` | Описание topology (sources/processors/sinks) |
+| `GET /state` | Снимок state stores (queryable store) + offsets consumer group |
+| `GET /metrics` | Ключевые метрики (input/output/late/state/commit interval) |
+| `POST /replay` | Replay: offsets→earliest + stateDir удалить + restart |
+
+### 16.9 Тесты
+
+**Юнит** (`LateCheckTest`, 6 тестов): логика late-отсечки без Kafka — first /
+freshest / within-grace / beyond-grace / zero-grace / future.
+
+**Интеграция** (`AnalyticsIntegrationTest`, Testcontainers Kafka 3.7, идёт ПО
+ПОРЯДКУ, общее состояние): поднимает Kafka, стартует Streams вручную (тот же
+граф, что в Spring), производит события и проверяет:
+1. **statefulAggregation** — 8 событий (6 заказов, 2 платежа) → product.stats
+   p1={2,1,100.50}, p2={2,1,250.00}; paid.total=350.50; status.counts
+   CREATED=4, PAID=1, CONFIRMED=1; order.windows p1=2, p2=2 (окно закрыто);
+   state store через queryable store; changelog-топики созданы.
+2. **lateEventsGotoLateTopic** — O7 (p3, t+100s) + P3 (p3, t+101s) поднимают
+   watermark p3; O8 (p3, t0) → **late**: уходит в `analytics.late` (оригинальный
+   JSON, key=orderId) и НЕ попадает в агрегаты (p3.orderCount=1, а не 2);
+   своевременное O7 НЕ в late.
+3. **replayRecomputesSameStats** — `POST /replay`: offsets→earliest + stateDir
+   удалён + restart. В НОВЫХ записях product.stats (offset > endOffset до
+   replay) p1={2,1,100.50}, p2={2,1,250.00} — **те же значения, не удвоенные**;
+   store: p1=2, p3=1, CREATED=4 (не 4/2/8).
+4. **stateRecoveryFromChangelog** — stop, stateDir удалить, start. Store
+   восстановлен из changelog: p1=2, p3=1, CREATED=4, TOTAL=350.50; новое
+   событие (O9 OrderPaid) → PAID=2 (поток жив).
+
+### 16.10 Запуск
+
+```bash
+docker compose up -d kafka
+# analytics (порт 8090) — отдельный терминал:
+mvn -pl analytics-service spring-boot:run
+
+# посмотреть topology / state / метрики:
+curl -s localhost:8090/topology | jq
+curl -s localhost:8090/state | jq
+curl -s localhost:8090/metrics | jq
+
+# replay (пересчитать с нуля):
+curl -X POST -s localhost:8090/replay | jq
+```
+
+Произвести события: любой producer в `orders.events` / `payments.events`
+(например, order-service/payment-service в Kafka-режиме, или
+`infra/kafka/kafka-produce.sh`). Статистика появится в
+`analytics.product.stats`, `analytics.status.counts`, `analytics.paid.total`,
+`analytics.order.windows`; late-события — в `analytics.late`.
+
+### 16.11 Итог этапа
+
+- **Kafka Streams** — потоковая обработка с локальным состоянием (RocksDB)
+  и changelog в Kafka (KIP-217). Состояние — кэш, Kafka — источник истины.
+- **Toplogy**: KStream (parse) → KTable (watermark, counts, sums, windows)
+  → KTable-KTable join (final product-stats) → sink (analytics.*).
+- **Windowing**: tumbling 60s + grace 5s. Окно закрывается по watermark
+  оконного store. **Late events** (per-product watermark + grace) →
+  `analytics.late`, в агрегаты не попадают.
+- **Exactly-once (EOS v2)**: commit interval 500ms, outgoing + changelog +
+  offsets в одной Kafka-транзакции. Состояние и offsets согласованы после
+  crash.
+- **Replay**: offsets→earliest + stateDir удалить + restart → те же значения
+  (count/sum идемпотентны). **Recovery**: stateDir удалить, start → store
+  восстановлен из changelog (KIP-217).
+- **Метрики**: input/output rate, late, e2e latency (event-time), state size,
+  commit interval. Prometheus + Grafana (профиль `observability`).
+- **Когда Streams НЕ нужен**: бизнес-состояние (заказ/платёж) — в БД (этапы
+  1–15). Streams — для realtime-аналитики, агрегатов, CTE, alerting, где
+  результат — поток, а не запись в БД.
 

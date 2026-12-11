@@ -12,3 +12,6 @@ target/
 
 .DS_Store
 nul
+
+# Этап 16: локальный state-dir Kafka Streams (RocksDB)
+data/

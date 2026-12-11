@@ -35,6 +35,9 @@
              и отказоустойчивость (Kafka: 3 брокера, RF=3, min.insync.replicas=2,
              acks=all; RabbitMQ: quorum queue, publisher confirms) -->
         <module>security-lab</module>
+        <!-- Этап 16: Kafka Streams — stateful-обработка (агрегации, state store,
+             changelog, late events, replay, metrics, exactly-once) -->
+        <module>analytics-service</module>
     </modules>
 
     <properties>
