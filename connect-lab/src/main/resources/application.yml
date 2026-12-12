@@ -1,0 +1,35 @@
+# Этап 17: лаборатория Kafka Connect (standalone против compose-профиля connect).
+#
+# Запуск:
+#   docker compose --profile connect up -d
+#   mvn -pl connect-lab spring-boot:run
+#   mvn -pl connect-lab spring-boot:run -Dspring-boot.run.arguments="--app.connect.steps=1,2,3"
+#   docker compose --profile connect down -v
+app:
+  connect:
+    # единственный сценарий лаборатории
+    scenario: connect
+    # подмножество шагов ("" = все [0]..[8]); пример: "1,2,3"
+    steps: ""
+    kafka:
+      # клиентская точка (host)
+      bootstrap: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    connect:
+      # REST API worker'а (compose: 8083:8083)
+      url: http://localhost:8083
+    postgres:
+      # для лабораторий — с хоста (compose: 15432:5432)
+      jdbc-url: jdbc:postgresql://localhost:15432/connectdb
+      # для CONF'а sink-коннектора — имя сервиса внутри compose-сети
+      connector-jdbc-url: jdbc:postgresql://connect-postgres:5432/connectdb
+      user: connect
+      password: connect
+    file:
+      # каталог на хосте, примонтированный в worker в /opt/connect-data
+      dir: infra/connect/data
+
+logging:
+  level:
+    root: WARN
+    com.example.mq.connectlab: INFO
+    org.apache.kafka: WARN

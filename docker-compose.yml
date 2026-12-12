@@ -298,6 +298,89 @@ services:
       - ./infra/security/rabbitmq/rabbitmq-secure.conf:/etc/rabbitmq/rabbitmq.conf:ro
       - ./infra/security/rabbitmq/cluster-rabbit.sh:/opt/rabbitmq/cluster-rabbit.sh:ro
 
+  # --- Этап 17: Kafka Connect (connect-lab) -------------------------
+  # Vanilla-образ Apache Kafka содержит коннекторы из коробки (connect/file,
+  # connect/jdbc + драйверы) — под plugin.path=/opt/kafka/connect. Worker
+  # запущен НЕ как брокер, а командой kafka-connect.sh (distributed mode,
+  # KRaft: docker-run; ZK не нужен).
+  #
+  #   docker compose --profile connect up -d
+  #   mvn -pl connect-lab spring-boot:run
+  #   REST API: http://localhost:8083 (curl localhost:8083/connectors)
+  #   Postgres sink: localhost:15432 (connect/connect, БД connectdb)
+  #
+  # value.converter.schemas.enable=true — стандартный «диалект» Connect:
+  # записи в темах выглядят как {"schema":{...},"data":{...}}.
+  connect-postgres:
+    image: postgres:16-alpine
+    container_name: mq-study-connect-postgres
+    profiles: [connect]
+    environment:
+      POSTGRES_USER: connect
+      POSTGRES_PASSWORD: connect
+      POSTGRES_DB: connectdb
+    ports:
+      - "15432:5432"
+    volumes:
+      - connect_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U connect -d connectdb"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  kafka-connect:
+    image: apache/kafka:3.7.0
+    container_name: mq-study-kafka-connect
+    profiles: [connect]
+    # вместо брокера — connect worker (entrypoint образа перезаписан)
+    entrypoint: ["/opt/kafka/bin/kafka-connect.sh"]
+    command:
+      - "--bootstrap-server"
+      - "kafka:9092"
+      - "--property"
+      - "group.id=mq-connect"
+      - "--property"
+      - "key.converter=org.apache.kafka.connect.storage.StringConverter"
+      - "--property"
+      - "value.converter=org.apache.kafka.connect.json.JsonConverter"
+      - "--property"
+      - "value.converter.schemas.enable=true"
+      - "--property"
+      - "offset.storage.topic=connect-offsets"
+      - "--property"
+      - "offset.storage.partitions=1"
+      - "--property"
+      - "offset.storage.replication.factor=1"
+      - "--property"
+      - "offset.flush.interval.ms=1000"
+      - "--property"
+      - "config.storage.topic=connect-configs"
+      - "--property"
+      - "config.storage.replication.factor=1"
+      - "--property"
+      - "status.storage.topic=connect-status"
+      - "--property"
+      - "status.storage.partitions=1"
+      - "--property"
+      - "status.storage.replication.factor=1"
+      - "--property"
+      - "plugin.path=/opt/kafka/connect"
+      - "--property"
+      - "topic.creation.enable=true"
+      - "docker-run"
+    ports:
+      - "8083:8083"   # REST API Connect
+    # file-source коннектор читает файл из каталога, примонтированного с хоста
+    # (lab пишет/дописывает туда строки)
+    volumes:
+      - ./infra/connect/data:/opt/connect-data
+    depends_on:
+      kafka:
+        condition: service_healthy
+      connect-postgres:
+        condition: service_healthy
+
 volumes:
   pgdata:
   rabbitmq_data:
@@ -310,6 +393,7 @@ volumes:
   rmq-secure-data-1:
   rmq-secure-data-2:
   rmq-secure-data-3:
+  connect_pgdata:
 
 networks:
   mq-secure:

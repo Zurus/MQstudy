@@ -25,6 +25,7 @@ partitions/keys/consumer groups, идемпотентность, saga, набл�
 | **14** | **Производительность, масштабирование, backpressure и защита зависимостей: нагрузочные сценарии 1 000/10 000 заказов, медленный consumer, несколько consumer'ов и партиций; метрики throughput/e2e latency/lag/DB pool; rate limiting (token bucket) + circuit breaker (fail fast, half-open probe) против retry-лавины; load-lab (6 сценариев) и E2E-тест 1000 заказов; почему больше партиций не всегда лучше, как не перегрузить БД** | ✅ **завершён** |
 | **15** | **Безопасность и отказоустойчивость брокеров: аутентификация (per-service пользователи, SASL/PLAIN), авторизация (Kafka ACL, RabbitMQ vhost + минимальные permissions), шифрование (TLS: SASL_SSL / AMQPS, анонимный доступ запрещён); 3 брокера Kafka (RF=3, min.insync.replicas=2, acks=all), RabbitMQ quorum queue (репликация + publisher confirms + поведение при потере узла); security-lab (IT + standalone-сценарии) и compose-профиль security** | ✅ **завершён** |
 | **16** | **Kafka Streams: stateful-обработка (analytics-service): topology (source → parse → stateful-агрегаты → sink), RocksDB state stores + changelog-топики (KIP-217), оконная агрегация + per-product watermark (late → analytics.late), exactly-once (EOS v2), replay и восстановление state; метрики (input/output rate, late, e2e latency, size state, commit interval); когда Streams не нужен** | ✅ **завершён** |
+| **17** | **Kafka Connect (connect-lab): worker и REST API (управление без kafka-connect-зависимостей), source file→topic (FileStreamSource, {schema,data}-диалект, file-offsets), sink topic→Postgres (JdbcSink, DDL из schema, upsert по key), at-least-once + idempotent upsert = effectively-once (reset offsets через KIP-106), poison record → task FAILED (tolerance=none) и DLQ (errors.tolerance=all, connect-error-* заголовки), pause/resume без потерь, внутренние топики connect-offsets/configs/status, метрики и lag; compose-профиль connect и IT на Testcontainers (worker — тот же vanilla-образ, CMD kafka-connect.sh)** | ✅ **завершён** |
 
 Каждый этап — git-тег `stage-N`, независимо запускаемый, с зелёными тестами.
 
@@ -543,12 +544,24 @@ mq-study/
 │           ├── EnvelopeTimestampExtractor # event-time из occurredAt (иначе partition timestamp)
 │           ├── StreamsManager             # start/stop/replay (offsets→earliest + stateDir wipe), state snapshot
 │           └── StreamsMetrics(+)State     # input/output rate, late, e2e latency, state size, commit interval
-└── (test) security-lab/src/test/...
+├── connect-lab/             # Этап 17: Kafka Connect (standalone против compose + IT)
+│   └── src/.../connectlab/
+│       ├── ConnectLabApplication + ConnectProperties (scenario=connect, steps, kafka/connect/postgres/file)
+│       └── lab/
+│           ├── ConnectConstants           # единственный источник правды: образы, темы, таблицы, коннекторы, учётка PG
+│           ├── ConnectRestClient          # тонкий REST-клиент worker'а (8083) — без kafka-connect-зависимостей
+│           ├── ConnectScenarios           # ядро шагов [0]..[8]: одинаково для standalone и IT
+│           └── ConnectLab                 # ApplicationRunner: выбор шагов --app.connect.steps=1,2,3
+├── (test) security-lab/src/test/...
     ├── lab/certs/TlsKit           # генерация self-signed CA + сертификатов (Docker, на время IT)
     ├── lab/kafka/SecureKafkaCluster  # 3 брокера KRaft (GenericContainer): SASL_SSL, ACL, stop/start брокера
     ├── lab/rabbit/SecureRabbitCluster # 3 узла RabbitMQ (AMQPS, vhost, permissions, quorum, stop/start узла)
     └── lab/{KafkaSecurity,RabbitSecurity,RabbitQuorum}IntegrationTest
                                     #   без Docker — пропускаются (DockerCondition, как в load-lab)
+└── (test) connect-lab/src/test/...
+    ├── lab/ConnectRestClientTest  # unit (без Docker): fake-worker на JDK HttpServer (что шлём, как разбираем, 404/409)
+    └── lab/ConnectLabIntegrationTest  # Testcontainers: Kafka (2 listener'а) + Postgres + worker (тот же image,
+                                    #   CMD kafka-connect.sh); без Docker — пропускаются (DockerCondition)
 ```
 
 Каталоги `*/src/main/resources/db/migration/<модуль>/` — Flyway-миграции
@@ -5448,4 +5461,238 @@ curl -X POST -s localhost:8090/replay | jq
 - **Когда Streams НЕ нужен**: бизнес-состояние (заказ/платёж) — в БД (этапы
   1–15). Streams — для realtime-аналитики, агрегатов, CTE, alerting, где
   результат — поток, а не запись в БД.
+
+## Этап 17: Kafka Connect — мост между Kafka и внешним миром (connect-lab)
+
+> Connect-lab — standalone-модуль + IT (как load-lab, security-lab):
+> сценарии против живого compose-профиля `connect`, те же сценарии в
+> Testcontainers. Никаких kafka-connect-зависимостей в лаборатории:
+> worker управляется через REST API, «правда» проверяется независимо
+> (Kafka-темы/offsets + прямой SQL в Postgres).
+
+### 17.1 Что такое Kafka Connect и когда он нужен
+
+Kafka Connect — фреймворк для переноса данных **между Kafka и внешними
+системами** (БД, файлы, SaaS, поиск) без написания своего consumer'а:
+
+| | Свой consumer (этапы 5–8) | Kafka Connect (этап 17) | Kafka Streams (этап 16) |
+|---|---|---|---|
+| Что делает | бизнес-логика + запись в БД | «труба»: тема ⇄ система | потоковая трансформация/агрегация |
+| Код | Java-сервис | конфиг (JSON/YAML) | Java (topology) |
+| Типовые сценарии | saga, статусы, идемпотентность | CDC (Debezium), выгрузка в DW/S3/GCS, репликация БД | аналитика, агрегаты, CTE, join двух потоков |
+| State | БД | offsets + DLQ | RocksDB + changelog |
+
+Правило выбора: **бизнес-решения — свой consumer/Streams; механика
+переноса (особенно «просто копирую из/в систему») — Connect**.
+
+### 17.2 Worker и REST API (управление без библиотек)
+
+Worker — процесс, который держит коннекторы и их задачи. Управляется
+обычным HTTP (порт 8083):
+
+```
+GET    /                          → {"version":"3.7.2",...}
+GET    /plugins                   → доступные классы коннекторов
+POST   /connectors                → {"name":"...","config":{...}}  (создать)
+GET    /connectors/{name}         → status: RUNNING/PAUSED/FAILED/PENDING + tasks
+PUT    /connectors/{name}/pause   → пауза      PUT .../resume → продолжить
+DELETE /connectors/{name}         → удалить
+GET    /metrics                   → метрики worker'а (Micrometer-JSON)
+```
+
+`ConnectRestClient` в лаборатории — это ~150 строк на JDK `HttpClient`:
+доказательство, что «управление Connect» — не магия, а REST. Поэтому
+лаборатория **не подключает kafka-connect-артефакты**: коннекторы живут
+в worker'е, а мы только шлём конфиги и проверяем результат независимо.
+
+Образ worker'а — тот же vanilla `apache/kafka:3.7.0`: дистрибутив содержит
+коннекторы из коробки (connect/file, connect/jdbc + JDBC-драйверы)
+под `plugin.path=/opt/kafka/connect`. Worker запускается командой
+`kafka-connect.sh` (distributed mode; в KRaft-контексте аргумент `docker-run`
+заменяет ZK-конфигурацию) — официальный сценарий использования этого образа.
+
+### 17.3 Source: file → topic (FileStreamSource)
+
+Коннектор читает строки файла (bind-mount: лаборатория пишет `stream.txt`
+на хосте, worker читает в контейнере) и кладёт каждую строку в тему:
+
+- **формат записей** — «диалект» Connect: `{"schema":{...},"data":"line-N"}`
+  (`value.converter=JsonConverter, schemas.enable=true`), а не наш envelope;
+- **file-offsets** хранятся во внутреннем топике `connect-offsets`
+  (consumer group worker'а): дописали в файл +5 строк → в тему ушло ровно 5
+  записей (не 25): коннектор читает с запомненного смещения, а не с начала;
+- коннектор — long-running «хвост»: он не «сконвертировал файл и умер»,
+  а наблюдает за файлом (как tail -f).
+
+Проверка в сценарии: 10 строк → 10 записей; append +5 → всего 15.
+
+### 17.4 Sink: topic → Postgres (JdbcSink)
+
+20 записей в `connect.sink.orders` (JSON-struct с schema) → таблица
+`orders_sink` в Postgres:
+
+- **DDL из schema**: `auto.create=true` + `auto.evolve=true` — колонки
+  создаются из полей struct'а (id int4, name varchar, amount float8);
+- **upsert по key**: `insert.mode=upsert` + `pk.mode=record_key` —
+  primary key — key записи (`key`-колонка, VARCHAR); одинаковый key
+  **перезаписывает** строку;
+- offsets sink'а коммитятся в `connect-offsets` (`offset.flush.interval.ms`),
+  consumer group sink'а = имя коннектора.
+
+Проверка: 20 записей → 20 строк (SQL `SELECT COUNT(*)` — независимо от
+worker'а); схема таблицы логируется через information_schema.
+
+### 17.5 Semantics: at-least-once + idempotent upsert = effectively-once
+
+Connect **не даёт** Kafka-транзакции (EOS) между «прочитать» и «написать
+в БД» — гарантия delivery у sink'а at-least-once: после сбоя/перезапуска
+записи между последним коммитом offsets и crash'ем **прочитаны заново**.
+Дубли в БД исключает **идемпотентность самого sink**:
+
+1. sink в паузе; committed offsets sink-группы сбрасываем в 0
+   (KIP-106: `listConsumerGroupOffsets` + `alterConsumerGroupOffsets` —
+   та же механика, что replay в analytics-service, только руками);
+2. backlog вырастает до 20 — task начнёт читать с НАЧАЛА топика;
+3. resume: все 20 записей обработаны повторно;
+4. строк в таблице — **20, а не 40**: upsert по key перезаписал.
+
+Это «effectively-once» на уровне данных (аналог этапа 13, но для внешних
+систем: идемпотентность — на стороне sink, а не на стороне БД-маркера).
+
+### 17.6 Poison record: почему поток падает — и как его спасти (DLQ)
+
+Битая запись (не JSON вовсе) при дефолтных настройках
+(`errors.tolerance=none`):
+
+1. converter не может десериализовать → task **FAILED**;
+2. следующая нормальная запись (`after-1`) **замирает в топике** —
+   её партиция стоит на poison-записи: одна битая запись остановила весь поток;
+3. lag sink'а растёт — это сигнал «нужно вмешаться» (как lag-инцидент этапа 10).
+
+Правильная конфигурация для потоков, которые «должны идти всегда»:
+
+```
+errors.tolerance=all                      # не ронять task на ошибочных записях
+errors.deadletterqueue.topic.name=connect.dlq
+errors.deadletterqueue.context.headers.enable=true
+errors.log.enable=true
+errors.retry.delay.max.ms=500
+```
+
+Результат (проверен в сценарии):
+
+- поток **идёт дальше**: `after-1` доставлена в таблицу, lag=0;
+- poison-запись в `connect.dlq` **с контекстом**: оригинальное значение
+  (чтобы починить/повторить) + заголовки `connect-error-class`,
+  `connect-error-message`, `connect-attempt`, `connect-topics`, `connect-partition`,
+  `connect-offset` (откуда она пришла);
+- метрика worker'а `task-error-total` растёт — ошибки видны в мониторинге.
+
+### 17.7 Pause/Resume: записи копятся, не теряются
+
+`PUT /connectors/{name}/pause` → consumer задачи останавливается,
+offsets не двигаются. Пришедшие за 10 записей копятся в топике
+(lag = 10). `resume` → задача добирает весь backlog: в таблице +10 строк,
+lag=0, ни одной потери, ни одного дубля. Так обновляют sink без downtime
+(например, при смене схемы БД) и разгружают зависимость.
+
+### 17.8 Внутренние топики и метрики
+
+Distributed mode (3 внутренних топика, все проверяются в сценарии):
+
+| Топик | Что хранит | Зачем |
+|---|---|---|
+| `connect-offsets` | source- и sink-offsets всех коннекторов | восстановление смещений после рестарта (аналог __consumer_offsets) |
+| `connect-configs` | конфиги коннекторов | единый источник конфигурации для кластера worker'ов |
+| `connect-status` | статусы задач | мониторинг/управление в распределённом режиме |
+
+Лаборатория измеряет то, что важно на проде:
+
+- **lag** = Σ(endOffset − committedOffset) по партициям (Admin API,
+  `listConsumerGroupOffsets`) — метрика здоровья sink'а;
+- **/metrics** worker'а — `task-error-total` (poison учтён), counts;
+- **offsets на самом деле пишутся**: `connect-offsets` и `connect-status`
+  не пусты после сценария.
+
+### 17.9 Тесты
+
+**Unit (без Docker, `ConnectRestClientTest`, 11 тестов)** — fake-worker на
+JDK `HttpServer` (`com.sun.net.httpserver`): что клиент шлёт (метод/путь/
+тело POST {name,config}) и как разбирает ответы (tasks[].state, 404 → null,
+metrics-массив). Находится баг, который не покрыть IT: `List.of(...).contains(null)`
+→ NPE в ожидании статуса (unknown connector).
+
+**IT (Testcontainers, `ConnectLabIntegrationTest`, 9 упорядоченных шагов)**:
+
+- Kafka — `apache/kafka:3.7.0` (KRaft) с **двумя listener'ами**: INTERNAL
+  (alias `kafka-internal:9092` — для worker'а) и EXTERNAL (host-mapped — для
+  лабораторий); Postgres 16 (alias `pg-internal:5432`);
+- **worker — тот же image `apache/kafka:3.7.0`, но CMD заменён на
+  `kafka-connect.sh ... docker-run`** (vanilla-дистрибутив содержит file+jdbc
+  коннекторы); bind-mount хостового каталога для file-source;
+- шаги [0]..[8] — тот же код, что standalone (`ConnectScenarios`):
+  чистый старт → plugins → file→topic (10, append→15) → sink 20 строк →
+  reset offsets (20, не 40) → poison (FAILED, after-1 замерла) →
+  DLQ (after-1 доставлена, poison в connect.dlq, lag=0) →
+  pause/resume (31 строка, без потерь) → метрики/внутренние топики/lag=0.
+
+Без Docker IT пропускаются (`DockerCondition`), unit-тесты работают.
+
+### 17.10 Запуск
+
+```bash
+# 1) стек: Kafka + Connect worker + Postgres (профиль connect)
+docker compose --profile connect up -d
+
+# 2) лаборатория (все шаги [0]..[8])
+mvn -pl connect-lab spring-boot:run
+
+#    только часть шагов (например, после ручных правок)
+mvn -pl connect-lab spring-boot:run -Dspring-boot.run.arguments="--app.connect.steps=1,2,3"
+
+# 3) ручная инспекция (пока профиль поднят)
+curl localhost:8083/connectors
+curl localhost:8083/metrics?name=task-error-total
+psql "postgresql://connect:connect@localhost:15432/connectdb" -c "SELECT * FROM orders_sink LIMIT 5"
+
+# 4) убрать
+docker compose --profile connect down -v
+```
+
+Полезные ручные проверки (то, что делает лаборатория автоматически):
+
+```bash
+# статус sink-коннектора (tasks[0].state: RUNNING/PAUSED/FAILED)
+curl -s localhost:8083/connectors/orders-jdbc-sink-dlq | python -m json.tool
+
+# DLQ-записи (poison + заголовки контекста)
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 --topic connect.dlq --from-beginning
+
+# offsets sink-коннектора (connect-offsets: key = sourcePartition, value = offset)
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 --topic connect-offsets --from-beginning
+```
+
+### 17.11 Итог этапа
+
+- **Kafka Connect** — управляемые «трубы» между Kafka и внешними системами:
+  конфиг вместо кода; worker'ы держат коннекторы и задачи.
+- **Source** (file→topic): формат {schema,data}, file-offsets в
+  `connect-offsets`, append (не re-read). **Sink** (topic→Postgres):
+  DDL из schema, upsert по key, offsets sink-группы = имя коннектора.
+- **Semantics**: at-least-once доставка + идемпотентный sink (upsert) =
+  effectively-once в данных: reset offsets в 0 → reprocess → строк не
+  прибавилось (20, не 40).
+- **Poison record**: дефолт (tolerance=none) — task FAILED, поток замер
+  (нормальные записи за ним не доставляются). Лечение — DLQ:
+  `errors.tolerance=all` + `errors.deadletterqueue.*` → поток идёт,
+  битые записи в `connect.dlq` с заголовками connect-error-*.
+- **Pause/resume** — без потерь и дублей (записи копятся, lag растёт,
+  после resume — 0).
+- **Наблюдаемость**: внутренние топики (offsets/configs/status),
+  `/metrics` worker'а, lag = end − committed.
+- **Где Connect, где не Connect**: выгрузка/CDC/репликация — Connect;
+  бизнес-логика — свой consumer (этапы 5–8); realtime-агрегаты — Streams
+  (этап 16).
 

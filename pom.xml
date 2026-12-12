@@ -38,6 +38,10 @@
         <!-- Этап 16: Kafka Streams — stateful-обработка (агрегации, state store,
              changelog, late events, replay, metrics, exactly-once) -->
         <module>analytics-service</module>
+        <!-- Этап 17: Kafka Connect — source/sink коннекторы (file → topic →
+             JDBC sink в Postgres), offsets, DLQ, at-least-once + upsert =
+             effectively-once, мониторинг (REST API 8083) -->
+        <module>connect-lab</module>
     </modules>
 
     <properties>
