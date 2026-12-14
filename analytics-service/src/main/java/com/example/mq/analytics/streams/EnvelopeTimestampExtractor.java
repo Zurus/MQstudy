@@ -1,27 +1,23 @@
 package com.example.mq.analytics.streams;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.streams.processor.TimestampExtractor;
 
-import java.time.Instant;
-import java.time.format.DateTimeParseException;
-
 /**
- * Event-time для потока: время события берём из {@code occurredAt}
- * конверта (а не из метки записи в Kafka — createTime).
+ * ЗАГЛУШКА (ветка learn, P5c): event-time экстрактор вырезан —
+ * вернётся в задаче 37 (event-time из конверта, occurredAt).
  *
- * <p>Зачем:
- * <ul>
- *   <li>оконные агрегаты и watermark строятся по ВРЕМЕНИ СОБЫТИЯ — иначе
- *       статистика «переезжала бы» между окнами при redelivery/replay;</li>
- *   <li>late-проверка (lookup-join с watermark) работает на event time;</li>
- *   <li>e2e-latency = «сейчас» - occurredAt меряется корректно.</li>
- * </ul>
+ * <p>Эталон (тег reference/v1.0):
+ * <pre>git show reference/v1.0:analytics-service/src/main/java/com/example/mq/analytics/streams/EnvelopeTimestampExtractor.java</pre>
  *
- * <p>Если occurredAt нет/битый — возвращаем {@code partitionTimestamp}
- * (для stream-источника это -1), и Streams использует метку самой записи.
+ * <p>Было в эталоне: timestamp записи = {@code occurredAt} из конверта
+ * (EventEnvelope) — time-stream processing: watermark и окна идут по
+ * ВРЕМЕНИ СОБЫТИЯ, а не по времени записи в топик; битое/отсутствующее
+ * время → fallback на метку партиции (-1 → current).
+ *
+ * <p>Заглушка сохраняет публичный API;
+ * {@link #extract} — UnsupportedOperationException («задача 37»).
  */
 public class EnvelopeTimestampExtractor implements TimestampExtractor {
 
@@ -33,25 +29,9 @@ public class EnvelopeTimestampExtractor implements TimestampExtractor {
 
     @Override
     public long extract(ConsumerRecord<Object, Object> record, long partitionTimestamp) {
-        Object value = record.value();
-        if (value instanceof byte[] bytes && bytes.length > 0) {
-            try {
-                JsonNode root = mapper.readTree(bytes);
-                String occurredAt = root.path("occurredAt").asText(null);
-                if (occurredAt == null) {
-                    occurredAt = root.path("payload").path("occurredAt").asText(null);
-                }
-                if (occurredAt != null) {
-                    try {
-                        return Instant.parse(occurredAt).toEpochMilli();
-                    } catch (DateTimeParseException ignore) {
-                        // битое время -> fallback на метку записи
-                    }
-                }
-            } catch (Exception ignore) {
-                // не JSON -> fallback на метку записи
-            }
-        }
-        return partitionTimestamp >= 0 ? partitionTimestamp : -1L;
+        // заглушка: задача 37 — occurredAt из конверта (JSON),
+        // fallback на partitionTimestamp
+        throw new UnsupportedOperationException(
+                "задача 37: event-time экстрактор (occurredAt из EventEnvelope)");
     }
 }

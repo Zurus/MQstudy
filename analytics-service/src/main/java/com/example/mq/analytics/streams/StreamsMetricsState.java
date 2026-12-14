@@ -1,133 +1,87 @@
 package com.example.mq.analytics.streams;
 
-import org.springframework.stereotype.Component;
-
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.LongAdder;
 
 /**
- * Собственные счётчики topology (этап 16) — «что я видел», а не «что видел
- * Kafka»: input/output/late — в peek-узах topology, e2e-latency — при разборе
- * события. Встроенные метрики Streams (process-latency, record-lateness,
- * commit-ratio) мы НЕ дублируем — их отдаёт KafkaStreams.metrics().
+ * ЗАГЛУШКА (ветка learn, P5c): состояние метрик Streams вырезано —
+ * вернётся в задаче 36 (input/output/late счётчики, e2e latency,
+ * rates по 60s-окну).
  *
- * <p>Rate (записей/сек) считается по минутным бакетам за последние 60 с —
- * простое и честное для учебного сервиса.
+ * <p>Эталон (тег reference/v1.0):
+ * <pre>git show reference/v1.0:analytics-service/src/main/java/com/example/mq/analytics/streams/StreamsMetricsState.java</pre>
+ *
+ * <p>Было в эталоне: счётчики input/output/late + rates по скользящему
+ * 60s-окну (time-бакеты) + средний e2e latency (now - occurredAt,
+ * отрицательные — не считаем); сюда пишут processor'ы топологии
+ * (onInput/onOutput/onLate/onRecordProcessed), отсюда читают
+ * gauge'и {@link StreamsMetrics}.
+ *
+ * <p>Заглушка сохраняет публичный API: записи — no-op, чтение —
+ * нулевые значения, {@link #snapshot} — UnsupportedOperationException.
  */
-@Component
 public class StreamsMetricsState {
-
-    private static final long WINDOW_MS = 60_000;
 
     private final AtomicLong inputTotal = new AtomicLong();
     private final AtomicLong outputTotal = new AtomicLong();
     private final AtomicLong lateTotal = new AtomicLong();
 
-    private final ConcurrentHashMap<Long, LongAdder> inputBuckets = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<Long, LongAdder> outputBuckets = new ConcurrentHashMap<>();
-
-    private final LongAdder e2eLatencySumMs = new LongAdder();
-    private final LongAdder e2eLatencyCount = new LongAdder();
-    private final AtomicLong e2eWindowStartMs = new AtomicLong(System.currentTimeMillis());
-
     /** Входящая запись (peek на источнике). */
     public void onInput() {
-        inputTotal.incrementAndGet();
-        bucket(inputBuckets).increment();
+        // заглушка: задача 36 — inputTotal + 60s-бакет
     }
 
     /** Исходящая запись статистики (peek на каждом to-узе). */
     public void onOutput() {
-        outputTotal.incrementAndGet();
-        bucket(outputBuckets).increment();
+        // заглушка: задача 36 — outputTotal + 60s-бакет
     }
 
     /** Событие отправлено в late-топик (не попало в агрегаты). */
     public void onLate() {
-        lateTotal.incrementAndGet();
+        // заглушка: задача 37 — lateTotal
     }
 
     /**
      * Обработано событие: e2e-latency = now - eventTime (event time из
-     * occurredAt). Отрицательные значения (событие из «будущего» по
-     * настенным часам) не считаем.
+     * occurredAt). Отрицательные значения не считаем.
      */
     public void onRecordProcessed(long e2eLatencyMs) {
-        if (e2eLatencyMs < 0) {
-            return;
-        }
-        long now = System.currentTimeMillis();
-        if (now - e2eWindowStartMs.get() > WINDOW_MS) {
-            e2eLatencySumMs.reset();
-            e2eLatencyCount.reset();
-            e2eWindowStartMs.set(now);
-        }
-        e2eLatencySumMs.add(e2eLatencyMs);
-        e2eLatencyCount.increment();
+        // заглушка: задача 36 — сумма/счётчик e2e latency по 60s-окну
     }
 
+    /** Всего входящих событий (orders + payments). */
     public long inputTotal() {
-        return inputTotal.get();
+        return 0;
     }
 
+    /** Всего исходящих записей статистики. */
     public long outputTotal() {
-        return outputTotal.get();
+        return 0;
     }
 
+    /** Событий, ушедших в late-топик. */
     public long lateTotal() {
-        return lateTotal.get();
+        return 0;
     }
 
-    /** Средний e2e latency за текущее 60-сек окно, мс (0 — пока пусто). */
+    /** Средний e2e latency (мс), 60s окно. */
     public double e2eLatencyAvgMs() {
-        long count = e2eLatencyCount.sum();
-        return count == 0 ? 0.0 : (double) e2eLatencySumMs.sum() / count;
+        return 0.0;
     }
 
+    /** Входящие события, rec/s (60s окно). */
     public double inputRatePerSec() {
-        return rate(inputBuckets);
+        return 0.0;
     }
 
+    /** Исходящие записи статистики, rec/s (60s окно). */
     public double outputRatePerSec() {
-        return rate(outputBuckets);
+        return 0.0;
     }
 
-    private static long bucketMinute(long now) {
-        return now - now % 60_000;
-    }
-
-    private LongAdder bucket(ConcurrentHashMap<Long, LongAdder> buckets) {
-        return buckets.computeIfAbsent(bucketMinute(System.currentTimeMillis()), m -> new LongAdder());
-    }
-
-    /** Сумма за последний 60-сек бакет / 60 — записей в секунду. */
-    private static double rate(ConcurrentHashMap<Long, LongAdder> buckets) {
-        long now = System.currentTimeMillis();
-        long minute = bucketMinute(now);
-        long sum = 0;
-        for (java.util.Map.Entry<Long, LongAdder> e : buckets.entrySet()) {
-            if (e.getKey() < now - WINDOW_MS) {
-                buckets.remove(e.getKey());
-                continue;
-            }
-            if (e.getKey() == minute) {
-                sum += e.getValue().sum();
-            }
-        }
-        return sum / 60.0;
-    }
-
-    /** Снимок для /internal/analytics/metrics (счётчики + rate). */
+    /** Полная сводка для /internal/analytics/metrics. */
     public Map<String, Object> snapshot() {
-        java.util.LinkedHashMap<String, Object> m = new java.util.LinkedHashMap<>();
-        m.put("inputTotal", inputTotal.get());
-        m.put("inputRatePerSec", inputRatePerSec());
-        m.put("outputTotal", outputTotal.get());
-        m.put("outputRatePerSec", outputRatePerSec());
-        m.put("lateTotal", lateTotal.get());
-        m.put("e2eLatencyAvgMs", e2eLatencyAvgMs());
-        return m;
+        throw new UnsupportedOperationException(
+                "задача 36: снимок метрик Streams (input/output/late, rates, e2e)");
     }
 }

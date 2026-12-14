@@ -1,38 +1,37 @@
 package com.example.mq.loadlab.lab;
 
-import com.example.mq.common.errors.TransientException;
 import com.example.mq.common.resilience.CircuitBreaker;
 import com.example.mq.common.resilience.RateLimiter;
 
-import java.time.Duration;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Этап 14: «платёжный шлюз» — зависимость, которую вызывает каждый
- * обработанный consumer'ом заказ. Поведение настраивается сценарием:
+ * ЗАГЛУШКА (ветка learn, P5c): «платёжный шлюз» нагрузки вырезан —
+ * вернётся в задаче 33 (resilience-составляющие — задача 32).
  *
- * <ul>
- *   <li><b>delayMs</b> — шлюз «думает» (медленная зависимость);</li>
- *   <li><b>failFirstN</b> — первые N вызовов падают
- *       ({@link TransientException}), дальше шлюж здоров — детерминированный
- *       сбой для проверки circuit breaker'а;</li>
- *   <li><b>rate limiter</b> (если включён) — ограничивает частоту вызовов
- *       ДО шлюза; {@code acquireWaitMs} накапливает, сколько потоки ждали;</li>
- *   <li><b>circuit breaker</b> (если включён) — fail fast, когда шлюз «лежит».</li>
- * </ul>
+ * <p>Эталон (тег reference/v1.0):
+ * <pre>git show reference/v1.0:load-lab/src/main/java/com/example/mq/loadlab/lab/GatewaySimulator.java</pre>
  *
- * <p>Всё считается атомарно (consumer'ов несколько потоков):
- * {@code calls} — реальных обращений к «железу» шлюза (fail-fast отказы
+ * <p>Было в эталоне: один «платёж» — rate limit (token bucket) ->
+ * circuit breaker (CLOSED/OPEN/HALF_OPEN) -> «железо» шлюза
+ * (считает обращения, падает failFirstN раз, думает delayMs).
+ * Всё считается атомарно (consumer'ов несколько потоков):
+ * {@code calls} — реальных обращений к «железу» (fail-fast отказы
  * НЕ в {@code calls}), {@code failures} — упавших, {@code rejected} —
  * отклонений breaker'ом.
+ *
+ * <p>Заглушка сохраняет публичный API; {@link #call()} —
+ * UnsupportedOperationException («задача 33»), счётчики — нулевые,
+ * rateLimiter/breaker — DISABLED (реальные экземпляры собирает
+ * студент из {@link LoadScenarioConfig.GatewayConfig} в задаче 33).
  */
 public class GatewaySimulator {
 
     private final LoadScenarioConfig.GatewayConfig config;
-    private final RateLimiter rateLimiter;
-    private final CircuitBreaker breaker;
+    private final RateLimiter rateLimiter = RateLimiter.DISABLED;
+    private final CircuitBreaker breaker = CircuitBreaker.DISABLED;
 
     private final AtomicInteger calls = new AtomicInteger();
     private final AtomicInteger failures = new AtomicInteger();
@@ -42,66 +41,38 @@ public class GatewaySimulator {
 
     public GatewaySimulator(LoadScenarioConfig cfg) {
         this.config = cfg.gateway();
-        this.rateLimiter = config.rateLimitPermits() > 0
-                ? new RateLimiter(config.rateLimitPermits(), Math.max(1, config.rateLimitBurst()))
-                : RateLimiter.DISABLED;
-        this.breaker = config.breakerEnabled()
-                ? new CircuitBreaker(new CircuitBreaker.Config(
-                        config.breakerThreshold(),
-                        Duration.ofSeconds(60),
-                        Duration.ofMillis(config.breakerOpenMs()),
-                        1,
-                        CircuitBreaker.Config.defaults().isFailure()),
-                        System::currentTimeMillis, null, cfg.name() + "-gateway")
-                : CircuitBreaker.DISABLED;
+        // заглушка: задача 32/33 — собрать RateLimiter (permits/burst из
+        // GatewayConfig) и CircuitBreaker (threshold/openMs) при включённых
+        // rateLimitPermits/breakerEnabled
     }
 
     /**
      * Один «платёж»: rate limit -> breaker -> шлюз.
      *
      * @return true — успех;
-     * @throws TransientException шлюз упал (или breaker open — fail fast)
+     * @throws com.example.mq.common.errors.TransientException шлюз упал
+     *                                                         (или breaker
+     *                                                         open — fail fast)
      */
     public boolean call() {
-        long waited = rateLimiter.acquire();
-        acquireWaitMs.addAndGet(waited);
-        try {
-            breaker.call(() -> {
-                hardwareCall();
-                return null;
-            });
-        } finally {
-            // фиксируем состояние и при успехе, и при fail-fast (OPEN -> rejected)
-            CircuitBreaker.State s = breaker.state();
-            maxBreakerState.accumulateAndGet(s, (a, b) -> a.ordinal() >= b.ordinal() ? a : b);
-        }
-        return true;
+        // заглушка: задача 33 — rateLimiter.acquire() -> breaker.call(hardwareCall)
+        throw new UnsupportedOperationException(
+                "задача 33: обращение к «шлюзу» (rate limit -> circuit breaker -> "
+                        + "hardware: failFirstN=" + config.failFirstN()
+                        + ", delayMs=" + config.delayMs() + ")");
     }
 
-    /** Само «железо» шлюза: считает обращения, падает failFirstN раз, думает delayMs. */
-    private void hardwareCall() {
-        int callNumber = calls.incrementAndGet();
-        if (callNumber <= config.failFirstN()) {
-            failures.incrementAndGet();
-            throw new TransientException("gateway down (simulated failure #" + callNumber + ")");
-        }
-        if (config.delayMs() > 0) {
-            try {
-                Thread.sleep(config.delayMs());
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        }
-    }
-
+    /** Реальных обращений к «железу» шлюза (fail-fast отказы не в calls). */
     public int calls() {
         return calls.get();
     }
 
+    /** Сколько вызовов шлюза упало. */
     public int failures() {
         return failures.get();
     }
 
+    /** Сколько мс consumer'ы суммарно ждали rate limiter. */
     public long acquireWaitMs() {
         return acquireWaitMs.get();
     }
@@ -110,10 +81,12 @@ public class GatewaySimulator {
         return breaker.state();
     }
 
+    /** Максимально «открытое» состояние breaker'а за всё время. */
     public CircuitBreaker.State maxBreakerState() {
         return maxBreakerState.get();
     }
 
+    /** Сколько вызовов breaker отклонил fail-fast. */
     public long breakerRejected() {
         return breaker.rejectedCount();
     }

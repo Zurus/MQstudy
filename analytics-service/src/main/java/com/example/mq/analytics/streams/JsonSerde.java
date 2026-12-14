@@ -1,100 +1,45 @@
 package com.example.mq.analytics.streams;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import org.apache.kafka.common.errors.SerializationException;
 import org.apache.kafka.common.serialization.Deserializer;
 import org.apache.kafka.common.serialization.Serde;
 import org.apache.kafka.common.serialization.Serializer;
 
-import java.util.Map;
-
 /**
- * JSON Serde для value-типов state store и outgoing-топиков
- * (ProductStats, OrderWindowStat, BigDecimal и т.п.).
+ * ЗАГЛУШКА (ветка learn, P5c): JSON Serde для Streams вырезан —
+ * вернётся в задаче 36.
  *
- * <p>Минималистичный (без configure-магии): тип задаётся конструктором,
- * mapper — тот самый, что в сервисе (JavaTimeModule и пр.).
+ * <p>Эталон (тег reference/v1.0):
+ * <pre>git show reference/v1.0:analytics-service/src/main/java/com/example/mq/analytics/streams/JsonSerde.java</pre>
+ *
+ * <p>Было в эталоне: Serde на ObjectMapper (key/value) для
+ * outgoing-топиков с JSON-значениями (ProductStats, BigDecimal)
+ * и чтение сырых байтов queryable store'ов.
+ *
+ * <p>Заглушка сохраняет публичный API; фабрика и serde'ы —
+ * UnsupportedOperationException («задача 36»).
  */
 public final class JsonSerde<T> implements Serde<T> {
 
-    private final Serializer<T> serializer;
-    private final Deserializer<T> deserializer;
-
     private JsonSerde(Class<T> type, ObjectMapper mapper) {
-        this.serializer = new JsonSerializer<>(mapper);
-        this.deserializer = new JsonDeserializer<>(type, mapper);
+        // заглушка: задача 36 — JsonSerializer/JsonDeserializer на ObjectMapper
     }
 
+    /** Фабрика: serde типа {@code type} на mapper'е. */
     public static <T> JsonSerde<T> of(Class<T> type, ObjectMapper mapper) {
-        return new JsonSerde<>(type, mapper);
+        throw new UnsupportedOperationException(
+                "задача 36: JSON Serde (" + type.getSimpleName() + " на ObjectMapper)");
     }
 
     @Override
     public Serializer<T> serializer() {
-        return serializer;
+        throw new UnsupportedOperationException(
+                "задача 36: JSON serializer (ObjectMapper.writeValueAsBytes)");
     }
 
     @Override
     public Deserializer<T> deserializer() {
-        return deserializer;
-    }
-
-    private static final class JsonSerializer<T> implements Serializer<T> {
-        private final ObjectMapper mapper;
-
-        private JsonSerializer(ObjectMapper mapper) {
-            this.mapper = mapper;
-        }
-
-        @Override
-        public void configure(Map<String, ?> configs, boolean isKey) {
-        }
-
-        @Override
-        public byte[] serialize(String topic, T data) {
-            if (data == null) {
-                return null;
-            }
-            try {
-                return mapper.writeValueAsBytes(data);
-            } catch (JsonProcessingException e) {
-                throw new SerializationException("cannot serialize " + data.getClass().getName(), e);
-            }
-        }
-
-        @Override
-        public void close() {
-        }
-    }
-
-    private static final class JsonDeserializer<T> implements Deserializer<T> {
-        private final Class<T> type;
-        private final ObjectMapper mapper;
-
-        private JsonDeserializer(Class<T> type, ObjectMapper mapper) {
-            this.type = type;
-            this.mapper = mapper;
-        }
-
-        @Override
-        public void configure(Map<String, ?> configs, boolean isKey) {
-        }
-
-        @Override
-        public T deserialize(String topic, byte[] data) {
-            if (data == null) {
-                return null;
-            }
-            try {
-                return mapper.readValue(data, type);
-            } catch (java.io.IOException e) {
-                throw new SerializationException("cannot deserialize to " + type.getName(), e);
-            }
-        }
-
-        @Override
-        public void close() {
-        }
+        throw new UnsupportedOperationException(
+                "задача 36: JSON deserializer (ObjectMapper.readValue)");
     }
 }
