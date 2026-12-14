@@ -92,13 +92,28 @@ DoD: с разрешения пользователя: mvn -q test-compile зе�
 -> заглушки. Оставить: KafkaConstants, events, codec, REST/домен.
 DoD: mvn -q test-compile и unit-тесты зелёные; в main-коде нет KafkaTemplate/Consumer/ContainerFactory вне заглушек. Commit.
 
-## P5. Вырезание надёжности/согласованности/продвинутого
+## P5a. Вырезание согласованности (задачи 15-21)
 
-По карте: вырезать решения задач 15-29: outbox (order/outbox), saga+компенсации, идемпотентность (processed events, idempotency), inbox, correlation (observation), метрики (common/metrics), observability, resilience (RateLimiter, CircuitBreaker), recovery, saga-таблицами кодом.
-OrderService/payment-service — упростить до базовой state machine (CREATED->PAID->CONFIRMED / FAILED), без оркестрации.
-Миграции ВСЕ оставить (таблицы будут пустыми до соответствующих задач).
-Скелетировать модули exactly-once-lab, load-lab, security-lab, analytics-service, connect-lab (компилируются, логика решений 30-38 вырезана).
-DoD: mvn -q test-compile и unit-тесты зелёные; mvn spring-boot:run любого сервиса стартует и принимает REST (проверить с разрешения пользователя на одном сервисе). Commit.
+По карте: вырезать решения задач 15-21: outbox (order/outbox), saga+компенсации, идемпотентность (processed events, idempotency), inbox, correlation (common/observation).
+-> заглушки (UnsupportedOperationException «задача NN: ...»). Миграции ВСЕ оставить (таблицы пустые до своих задач).
+OrderService/payment-service — упростить до базовой state machine (CREATED->PAID->CONFIRMED / FAILED), без оркестрации/компенсаций.
+Удалить тесты main, тестирующие вырезанное.
+Работай строго по docs/learning-map.md, лишнее не перечитывай.
+DoD: (с разрешения) mvn -q test-compile и unit-тесты зелёные. Commit.
+
+## P5b. Вырезание продвинутого (задачи 22-29)
+
+По карте: вырезать решения задач 22-29: метрики (common/metrics), observability, resilience (RateLimiter, CircuitBreaker), recovery (common/recovery, replay-контроллеры), код lag/backpressure.
+-> заглушки. Удалить тесты main, тестирующие вырезанное.
+Работай строго по docs/learning-map.md.
+DoD: (с разрешения) mvn -q test-compile и unit-тесты зелёные. Commit.
+
+## P5c. Скелетирование lab-модулей (задачи 30-38)
+
+Скелетировать exactly-once-lab, load-lab, security-lab, analytics-service, connect-lab:
+оставить pom, структуру пакетов, каркасные классы, вырезать решения: streams-топологии, connect-клиент, lab-сценарии, late/watermark-логику.
+Работай строго по docs/learning-map.md.
+DoD: (с разрешения) mvn -q test-compile зелёный по всему learn; unit-тесты зелёные. Commit.
 
 ## P6. Тестовая инфраструктура
 

@@ -1,53 +1,32 @@
 package com.example.mq.common.observation;
 
 import jakarta.servlet.Filter;
+import jakarta.servlet.ServletException;
 import jakarta.servlet.ServletRequest;
 import jakarta.servlet.ServletResponse;
-import jakarta.servlet.http.HttpServletRequest;
-import jakarta.servlet.http.HttpServletResponse;
-
+import jakarta.servlet.FilterChain;
 import java.io.IOException;
-import java.util.UUID;
 
 /**
- * Этап 9: correlationId в HTTP-линии.
+ * ЗАГЛУШКА (ветка learn, P5): пропуск запроса без correlation-контекста —
+ * восстанавливается в задаче 23 (X-Correlation-Id: прочитать/сгенерировать,
+ * MDC на время запроса, эхо в ответном заголовке).
  *
- * <p>Для КАЖДОГО HTTP-запроса:
- * <ol>
- *   <li>читает заголовок {@link CorrelationContext#HTTP_HEADER}
- *       ({@code X-Correlation-Id}); если клиент не прислал — генерирует
- *       новый UUID (идемпотентный повтор запроса может передать свой
- *       исходный id — тогда сценарий прослеживается от клиента);</li>
- *   <li>ставит его в MDC — все логи запроса (контроллер, сервис,
- *       публикация события) несут {@code [cid:...]};</li>
- *   <li>возвращает тот же id в ОТВЕТЕ (заголовок X-Correlation-Id) —
- *       клиент получает «чек» и может найти логи своего запроса;</li>
- *   <li>в finally убирает из MDC (потоки Tomcat переиспользуются).</li>
- * </ol>
+ * <p>Эталон:
+ * <pre>
+ *   git show reference/v1.0:common/src/main/java/com/example/mq/common/observation/CorrelationIdFilter.java
+ * </pre>
  *
- * <p>С этого момента correlationId живёт в событии (поле конверта),
- * которого создаст запрос, и дальше — в заголовках сообщений и логах
- * всех consumer'ов (см. {@link CorrelationContext}).
+ * <p>Заглушка — passthrough: REST-эндпоинты работают, но correlationId
+ * в MDC не попадает (логирование без [cid] — осознанное «красное»
+ * состояние до задачи 23).
  */
 public class CorrelationIdFilter implements Filter {
 
     @Override
     public void doFilter(ServletRequest request, ServletResponse response,
-                         jakarta.servlet.FilterChain chain)
-            throws IOException, jakarta.servlet.ServletException {
-        HttpServletRequest req = (HttpServletRequest) request;
-        HttpServletResponse res = (HttpServletResponse) response;
-
-        String correlationId = req.getHeader(CorrelationContext.HTTP_HEADER);
-        if (correlationId == null || correlationId.isBlank()) {
-            correlationId = UUID.randomUUID().toString();
-        }
-        CorrelationContext.begin(correlationId);
-        res.setHeader(CorrelationContext.HTTP_HEADER, correlationId);
-        try {
-            chain.doFilter(request, response);
-        } finally {
-            CorrelationContext.end();
-        }
+                         FilterChain chain) throws IOException, ServletException {
+        // заглушка P5: passthrough (задача 23)
+        chain.doFilter(request, response);
     }
 }

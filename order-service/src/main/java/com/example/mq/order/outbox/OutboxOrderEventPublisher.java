@@ -6,45 +6,26 @@ import com.example.mq.common.OrderCreatedEvent;
 import com.example.mq.common.OrderFailedEvent;
 import com.example.mq.common.OrderPaidEvent;
 import com.example.mq.order.persistence.OutboxEntryRepository;
-import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.example.mq.common.errors.EventPublishException;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
-import java.util.UUID;
-
 /**
- * Этап 7 (transactional outbox): реализация {@link com.example.mq.order.events.OrderEventPublisher}
- * для Kafka-режима.
+ * ЗАГЛУШКА (ветка learn, P5): transactional outbox вырезан (задача 17).
  *
- * <p><b>Ключевое отличие от этапа 5:</b> метод НЕ публикует событие в Kafka.
- * Он записывает событие в таблицу {@code outbox} — в ТУЖЕ транзакцию, что и
- * вызвавшая его бизнес-операция (OrderService.createOrder/handlePaymentCompleted/
- * cancelOrder — все {@code @Transactional}; propagation REQUIRED).
+ * <p>Эталон (запись события в таблицу outbox в ту же транзакцию,
+ * тег reference/v1.0):
+ * <pre>
+ *   git show reference/v1.0:order-service/src/main/java/com/example/mq/order/outbox/OutboxOrderEventPublisher.java
+ * </pre>
  *
- * <p>Последствия:
- * <ul>
- *   <li>бизнес-транзакция больше не «знает» о брокере: крах между commit
- *       и публикацией, неподтверждённая публикация и dual write
- *       «заказ в БД, события нет» перестают существовать;</li>
- *   <li>опубликовано ли событие — вопрос relay'я ({@link OutboxRelay}):
- *       он читает PENDING-записи и публикует их в Kafka (at-least-once,
- *       дубли гасит идемпотентность consumer'а, этап 6).</li>
- * </ul>
- *
- * <p>В RabbitMQ-режиме (дефолт) активен старый
- * {@link com.example.mq.order.events.RabbitOrderEventPublisher} (этап 3,
- * publisher confirms) — outbox в этом этапе накрывает Kafka-путь;
- * паттерн транспорта-агностичен и применим к RabbitMQ-режиму так же.
+ * <p>Скелет сохранён: реализация порта {@link com.example.mq.order.events.OrderEventPublisher}
+ * для Kafka-режима, конструктор (OutboxEntryRepository, ObjectMapper).
+ * publish* — red с наводящим сообщением.
  */
 @Component
 @ConditionalOnProperty(prefix = "app.kafka", name = "enabled", havingValue = "true")
 public class OutboxOrderEventPublisher implements com.example.mq.order.events.OrderEventPublisher {
-
-    private static final Logger log = LoggerFactory.getLogger(OutboxOrderEventPublisher.class);
 
     private final OutboxEntryRepository outbox;
     private final ObjectMapper objectMapper;
@@ -56,46 +37,36 @@ public class OutboxOrderEventPublisher implements com.example.mq.order.events.Or
 
     @Override
     public void publishOrderCreated(OrderCreatedEvent event) {
-        write(OutboxEventType.ORDER_CREATED, event.orderId(), event);
+        throw new UnsupportedOperationException(
+                "задача 17: outbox — не публиковать событие, а записать его в таблицу outbox "
+                        + "(PENDING) в ТУЮ ЖЕ транзакцию, что и бизнес-операция");
     }
 
     @Override
     public void publishOrderPaid(OrderPaidEvent event) {
-        write(OutboxEventType.ORDER_PAID, event.orderId(), event);
+        throw new UnsupportedOperationException(
+                "задача 17: outbox — записать событие OrderPaid в таблицу outbox (PENDING) "
+                        + "в той же транзакции");
     }
 
     @Override
     public void publishOrderCancelled(OrderCancelledEvent event) {
-        write(OutboxEventType.ORDER_CANCELLED, event.orderId(), event);
+        throw new UnsupportedOperationException(
+                "задача 17: outbox — записать событие OrderCancelled в таблицу outbox (PENDING) "
+                        + "в той же транзакции");
     }
 
     @Override
     public void publishOrderFailed(OrderFailedEvent event) {
-        write(OutboxEventType.ORDER_FAILED, event.orderId(), event);
+        throw new UnsupportedOperationException(
+                "задача 17: outbox — записать событие OrderFailed в таблицу outbox (PENDING) "
+                        + "в той же транзакции");
     }
 
     @Override
     public void publishOrderConfirmed(OrderConfirmedEvent event) {
-        write(OutboxEventType.ORDER_CONFIRMED, event.orderId(), event);
-    }
-
-    /**
-     * Запись в outbox в рамках текущей бизнес-транзакции. Откатится вместе
-     * с ней, если бизнес-операция не дойдёт до commit (и наоборот: запись
-     * есть только если бизнес-данные закоммичены).
-     */
-    private void write(OutboxEventType type, UUID orderId, Object event) {
-        String payload;
-        try {
-            payload = objectMapper.writeValueAsString(event);
-        } catch (JsonProcessingException e) {
-            // не сериализовали — не пишем «половинчатое» событие;
-            // транзакция откатится, бизнес-операция тоже
-            throw new EventPublishException("Cannot serialize " + type + " to outbox payload: "
-                    + e.getMessage(), e);
-        }
-        outbox.save(OutboxEntry.forOrder(orderId, type, payload));
-        log.info("Outbox: {} queued for orderId={} (published by relay, not by this transaction)",
-                type, orderId);
+        throw new UnsupportedOperationException(
+                "задача 17: outbox — записать событие OrderConfirmed в таблицу outbox (PENDING) "
+                        + "в той же транзакции");
     }
 }
