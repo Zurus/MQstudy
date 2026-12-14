@@ -2,61 +2,37 @@ package com.example.mq.inventory.events;
 
 import com.example.mq.common.InventoryFailedEvent;
 import com.example.mq.common.InventoryReservedEvent;
-import com.example.mq.common.RabbitConstants;
-import com.example.mq.common.publishing.ConfirmingPublisher;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
 /**
- * Producer inventory-service (этап 4): InventoryReserved / InventoryFailed.
+ * ЗАГЛУШКА (ветка learn, P3): RabbitMQ-публикатор inventory-service вырезан —
+ * реализуется в задаче 03 (RabbitPaymentFlow: резерв + результат).
  *
- * <p>Маршрутизация: TOPIC exchange (routing key inventory.reserved /
- * inventory.failed — функциональных потребителей нет, это «конец ветки»
- * сценария в Rabbit-режиме) + FANOUT (копия в audit-service).
+ * <p>Эталон (тег reference/v1.0):
+ * <pre>git show reference/v1.0:inventory-service/src/main/java/com/example/mq/inventory/events/RabbitInventoryEventPublisher.java</pre>
  *
- * <p>Publisher confirms как и у других producer'ов (этап 3): без
- * подтверждения — EventPublishException, и транзакция резерва
- * откатится (состояние + событие не расходятся).
+ * <p>Как работало: публикация через {@code ConfirmingPublisher} в TOPIC
+ * exchange orders.exchange (inventory.reserved / inventory.failed) + копия
+ * в FANOUT orders.fanout для audit. Конец ветки — функциональных
+ * consumer'ов этих событий в Rabbit-режиме нет.
  *
- * <p>Активен при {@code app.rabbitmq.enabled=true} (дефолт); в Kafka-режиме
- * (этап 8) его заменяет {@link KafkaInventoryEventPublisher}.
+ * <p>Только RabbitMQ-транспорт. В Kafka-режиме активен
+ * KafkaInventoryEventPublisher (не тронут до P4).
  */
 @Component
 @ConditionalOnProperty(prefix = "app.rabbitmq", name = "enabled", havingValue = "true", matchIfMissing = true)
 public class RabbitInventoryEventPublisher implements InventoryEventPublisher {
 
-    private static final Logger log = LoggerFactory.getLogger(RabbitInventoryEventPublisher.class);
-
-    private final ConfirmingPublisher publisher;
-
-    public RabbitInventoryEventPublisher(ConfirmingPublisher publisher) {
-        this.publisher = publisher;
-    }
-
     @Override
     public void publishInventoryReserved(InventoryReservedEvent event) {
-        log.info("Publishing InventoryReserved (publisher confirms on): eventId={}, orderId={}, "
-                        + "product={}, qty={}, correlationId={} -> {} + {}",
-                event.eventId(), event.orderId(), event.productId(), event.quantity(),
-                event.correlationId(),
-                RabbitConstants.EXCHANGE, RabbitConstants.EXCHANGE_FANOUT);
-        publisher.publish(RabbitConstants.EXCHANGE, RabbitConstants.INVENTORY_RESERVED_ROUTING_KEY,
-                "InventoryReserved " + event.eventId(), event);
-        publisher.publish(RabbitConstants.EXCHANGE_FANOUT, RabbitConstants.INVENTORY_RESERVED_ROUTING_KEY,
-                "InventoryReserved " + event.eventId(), event);
+        throw new UnsupportedOperationException(
+                "задача 03: опубликовать InventoryReserved в RabbitMQ (TOPIC + копия в FANOUT для audit)");
     }
 
     @Override
     public void publishInventoryFailed(InventoryFailedEvent event) {
-        log.info("Publishing InventoryFailed (publisher confirms on): eventId={}, orderId={}, "
-                        + "reason={}, correlationId={} -> {} + {}",
-                event.eventId(), event.orderId(), event.reason(), event.correlationId(),
-                RabbitConstants.EXCHANGE, RabbitConstants.EXCHANGE_FANOUT);
-        publisher.publish(RabbitConstants.EXCHANGE, RabbitConstants.INVENTORY_FAILED_ROUTING_KEY,
-                "InventoryFailed " + event.eventId(), event);
-        publisher.publish(RabbitConstants.EXCHANGE_FANOUT, RabbitConstants.INVENTORY_FAILED_ROUTING_KEY,
-                "InventoryFailed " + event.eventId(), event);
+        throw new UnsupportedOperationException(
+                "задача 03: опубликовать InventoryFailed в RabbitMQ (TOPIC + копия в FANOUT для audit)");
     }
 }
