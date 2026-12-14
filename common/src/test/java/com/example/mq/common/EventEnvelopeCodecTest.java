@@ -96,6 +96,11 @@ class EventEnvelopeCodecTest {
      * Codec с реестром JSON Schema (этап 12) — ровно как в сервисах:
      * KafkaOrderEventPublisher/KafkaPaymentEventPublisher/KafkaInventoryEventPublisher
      * передают EventSchemaRegistry.defaultRegistry().
+     *
+     * <p>Ветка learn (P5b): EventSchemaRegistry — заглушка (задача 22),
+     * producer-side JSON-Schema-валидация вырезана — тесты «несовместимое
+     * тело отклоняется» (missingRequiredField/enumValueOutsideVocabulary)
+     * удалены, вернутся с задачей 22.
      */
     private EventEnvelopeCodec codecWithRegistry() {
         return new EventEnvelopeCodec(mapper,
@@ -105,8 +110,7 @@ class EventEnvelopeCodecTest {
     @Test
     void encode_withSchemaRegistry_validCurrentVersion_published() throws Exception {
         // contract test: producer публикует ВАЛИДНОЕ событие (текущая версия
-        // v4 c новым опциональным discountCode) — payload проходит JSON
-        // Schema СВОЕЙ версии ДО отправки в топик
+        // v4 c новым опциональным discountCode)
         OrderCreatedEvent v4 = OrderCreatedEvent.forOrder(
                 ORDER_ID, "customer-1", new BigDecimal("123.45"),
                 "product-1", 2, "web", "SAVE10", "corr-42");
@@ -119,33 +123,6 @@ class EventEnvelopeCodecTest {
         OrderCreatedEvent back = codec.toEvent(codec.decode(json, "OrderCreated"),
                 OrderCreatedEvent.class);
         assertThat(back).isEqualTo(v4);
-    }
-
-    @Test
-    void encode_withSchemaRegistry_missingRequiredField_rejected() {
-        // producer ОТКЛОНЯЕТ несовместимое событие (reject до публикации):
-        // v4 требует orderId, а его нет — InvalidEventException, в топик
-        // событие не попадёт
-        OrderCreatedEvent broken = new OrderCreatedEvent(UUID.randomUUID(), 4, null,
-                "c1", new BigDecimal("1.00"), "p1", 1, null, null,
-                java.time.Instant.now(), "x");
-        assertThatThrownBy(() -> codecWithRegistry().encode("OrderCreated", broken))
-                .isInstanceOf(EventEnvelopeCodec.InvalidEventException.class)
-                .hasMessageContaining("orderId");
-    }
-
-    @Test
-    void encode_withSchemaRegistry_enumValueOutsideVocabulary_rejected() {
-        // producer отклоняет событие со значением вне словаря enum (v3:
-        // OUT_OF_STOCK/BACKORDER) — свободный текст в failureCode не
-        // пройдёт новую схему
-        com.example.mq.common.InventoryFailedEvent broken =
-                new com.example.mq.common.InventoryFailedEvent(
-                        UUID.randomUUID(), 3, UUID.randomUUID(), "some text",
-                        "NOT_IN_ENUM", java.time.Instant.now(), "x");
-        assertThatThrownBy(() -> codecWithRegistry().encode("InventoryFailed", broken))
-                .isInstanceOf(EventEnvelopeCodec.InvalidEventException.class)
-                .hasMessageContaining("failureCode");
     }
 
     @Test

@@ -3,48 +3,30 @@ package com.example.mq.common.resilience;
 import java.util.function.LongSupplier;
 
 /**
- * Этап 14: rate limiter «ведро с токенами» (token bucket) — ограничение
- * частоты вызовов к зависимому сервису (платёжный шлюз, БД, внешний API),
- * независимо от того, сколько consumer'ов и сообщений одновременно
- * пытают обработать.
+ * ЗАГЛУШКА (ветка learn, P5b): token-bucket rate limiter вырезан —
+ * вернётся в задаче 32.
  *
- * <p>Механика: в «ведре» не больше {@code burstCapacity} токенов;
- * токены наполняются со скоростью {@code permitsPerSecond}. Каждый вызов
- * требует 1 токен; если токенов нет — {@link #acquire()} блокирует поток
- * до появления токена (не бросает исключение: замедлить — лучше, чем
- * отказать).
+ * <p>Эталон (тег reference/v1.0):
+ * <pre>git show reference/v1.0:common/src/main/java/com/example/mq/common/resilience/RateLimiter.java</pre>
  *
- * <p>Два параметра, два разных эффекта:
- * <ul>
- *   <li>{@code permitsPerSecond} — среднюю частоту (долдолгую нагрузку на
- *       зависимый сервис);</li>
- *   <li>{@code burstCapacity} — пиковый «выброс»: сколько вызовов подряд
- *       разрешено, когда ведро полно (например, после паузы). Бурст
- *       нужен, чтобы лимит не «рубил» нормальные пиковые волны; но и не
- *       должен быть равен concurrency × prefetch — иначе limiter не
- *       ограничивает ничего.</li>
- * </ul>
+ * <p>Было в эталоне: token bucket (permits-per-second + burst-емкость,
+ * injectable clock для детерминированных unit-тестов): acquire() —
+ * блокирующее ожидание токена (возвращает waited-мс), tryAcquire() —
+ * неблокирующий запрос, timeUntilNextTokenMillis()/availableTokens() —
+ * диагностика для метрик/контроллеров.
  *
- * <p>Почему именно на consumer'е (а не на producer'е): потребитель —
- * тот, кто вызывает зависимый сервис. Замедление consumer'а — это и есть
- * backpressure: сообщения копятся в брокере (dешёвое хранилище), а не
- * превращаются в перегрузку БД/шлюза (дорогие ресурсы).
- *
- * <p>Thread-safe: все consumer-потоки делят один экземпляр (лимит — на
- * сервис в целом, а не на поток). Часы инджектуются для детерминированных
- * unit-тестов (прод — {@code System.currentTimeMillis}).
+ * <p>Заглушка сохраняет публичный API (GatewayResilience, SimulatorController
+ * компилируются без изменений): {@link #isEnabled()} и getters — benign
+ * значения, любое ожидание токена ({@link #acquire}, {@link #tryAcquire},
+ * {@link #timeUntilNextTokenMillis}) бросает UnsupportedOperationException.
  */
 public class RateLimiter {
 
-    /** Выключенный лимитер: acquire() не ждёт (тесты/режимы без лимита). */
+    /** Выключенный лимитер (тесты/режимы без лимита). */
     public static final RateLimiter DISABLED = new RateLimiter(0, 0, System::currentTimeMillis);
 
     private final double permitsPerSecond;
     private final double maxTokens;
-    private final LongSupplier clockMillis;
-
-    private double tokens;
-    private long lastRefillMillis;
 
     /**
      * @param permitsPerSecond средняя частота (0 = выключен)
@@ -57,9 +39,6 @@ public class RateLimiter {
     public RateLimiter(double permitsPerSecond, int burstCapacity, LongSupplier clockMillis) {
         this.permitsPerSecond = Math.max(0.0, permitsPerSecond);
         this.maxTokens = Math.max(1.0, burstCapacity);
-        this.clockMillis = clockMillis;
-        this.tokens = this.maxTokens;
-        this.lastRefillMillis = clockMillis.getAsLong();
     }
 
     public boolean isEnabled() {
@@ -67,53 +46,29 @@ public class RateLimiter {
     }
 
     /**
-     * Блокирующее получение 1 токена (после возврата — можно вызывать
-     * зависимый сервис). Возвращает, сколько миллисекунд поток ждал —
-     * для метрики «сколько времени consumer тратит на ожидание лимита».
+     * Блокирующее получение 1 токена; возвращает waited-мс
+     * (для метрики «сколько времени consumer тратит на ожидание лимита»).
      */
     public long acquire() {
-        long waited = 0;
-        while (!tryAcquire()) {
-            long sleepMs = timeUntilNextTokenMillis();
-            sleepMs = Math.min(Math.max(1, sleepMs), 250);
-            try {
-                Thread.sleep(sleepMs);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
-            }
-            waited += sleepMs;
-        }
-        return waited;
+        throw new UnsupportedOperationException(
+                "задача 32: token bucket — блокирующее ожидание токена");
     }
 
     /** Непрозрачный (неблокирующий) запрос токена. */
     public synchronized boolean tryAcquire() {
-        if (!isEnabled()) {
-            return true;
-        }
-        refill(clockMillis.getAsLong());
-        if (tokens >= 1.0) {
-            tokens -= 1.0;
-            return true;
-        }
-        return false;
+        throw new UnsupportedOperationException(
+                "задача 32: token bucket — запрос токена");
     }
 
     /** Сколько миллисекунд ждать до следующего токена (оценка). */
     public synchronized long timeUntilNextTokenMillis() {
-        if (!isEnabled()) {
-            return 0;
-        }
-        refill(clockMillis.getAsLong());
-        double missing = 1.0 - tokens;
-        return (long) Math.ceil(missing / permitsPerSecond * 1000.0);
+        throw new UnsupportedOperationException(
+                "задача 32: token bucket — оценка ожидания");
     }
 
     /** Доступных токенов сейчас (для метрик/диагностики). */
     public synchronized double availableTokens() {
-        refill(clockMillis.getAsLong());
-        return tokens;
+        return 0.0;
     }
 
     public double permitsPerSecond() {
@@ -122,13 +77,5 @@ public class RateLimiter {
 
     public double burstCapacity() {
         return maxTokens;
-    }
-
-    private void refill(long nowMillis) {
-        long elapsed = Math.max(0, nowMillis - lastRefillMillis);
-        if (elapsed > 0) {
-            tokens = Math.min(maxTokens, tokens + elapsed / 1000.0 * permitsPerSecond);
-            lastRefillMillis = nowMillis;
-        }
     }
 }

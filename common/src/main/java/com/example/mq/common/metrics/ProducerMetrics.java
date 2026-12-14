@@ -1,30 +1,21 @@
 package com.example.mq.common.metrics;
 
-import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
-import io.micrometer.core.instrument.Tags;
 
 /**
- * Этап 9: метрики ПРОДЮСЕРОВ (отправленные сообщения).
+ * ЗАГЛУШКА (ветка learn, P5b): метрики ПРОДЮСЕРОВ вырезаны —
+ * вернутся в задаче 24.
  *
- * <p>Единственный счётчик проекта «что ушло в брокер»:
+ * <p>Эталон (тег reference/v1.0):
+ * <pre>git show reference/v1.0:common/src/main/java/com/example/mq/common/metrics/ProducerMetrics.java</pre>
  *
- * <ul>
- *   <li>{@code mq.producer.messages.sent} (counter, теги service, destination)
- *       — количество опубликованных и ПОДТВЕРЖДЁННЫХ брокером сообщений:
- *       RabbitMQ — после publisher confirm (ConfirmingPublisher),
- *       Kafka — после acks=all (Kafka*-publisher). destination — топик
- *       (Kafka) или exchange (RabbitMQ). Неподтверждённая публикация
- *       бросает EventPublishException и счётчик НЕ растёт — метрика
- *       совпадает с «достоверно доставлено».</li>
- * </ul>
+ * <p>Было в эталоне: счётчик {@code mq.producer.messages.sent}
+ * (теги service, destination) — растёт только после подтверждения
+ * публикации брокером (RabbitMQ — publisher confirm, Kafka — acks=all);
+ * totalSent() — сумма для тестов/отладки.
  *
- * <p>Чтение (Grafana): rate(mq_producer_messages_sent_total) по service —
- * «сколько событий сервис генерирует»; сравнение sent (producer A) и
- * received (consumer B) по одному сценарию показывает доставку end-to-end.
- *
- * <p>Экземпляр — на сервис (тег service), как у {@link ConsumerMetrics};
- * передаётся publisher'ам (RabbitConfig/KafkaConfig сервисов).
+ * <p>Заглушка сохраняет публичный API (publisher'ы и бёны сервисов
+ * компилируются без изменений), записи — no-op, чтение — нулевые значения.
  */
 public class ProducerMetrics {
 
@@ -42,19 +33,11 @@ public class ProducerMetrics {
      * @param destination топик Kafka или exchange RabbitMQ
      */
     public void recordSent(String destination) {
-        Counter.builder("mq.producer.messages.sent")
-                .tags(Tags.of("service", service, "destination", destination))
-                .description("Messages published and confirmed by the broker")
-                .register(registry)
-                .increment();
+        // заглушка: задача 24 — счётчик mq.producer.messages.sent
     }
 
     /** Чтение для тестов: всего отправлено с запуска (все destination). */
     public long totalSent() {
-        return (long) registry.find("mq.producer.messages.sent")
-                .tags("service", service)
-                .counters().stream()
-                .mapToDouble(c -> c.count())
-                .sum();
+        return 0;
     }
 }

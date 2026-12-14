@@ -10,86 +10,49 @@ import org.springframework.stereotype.Component;
 import java.util.function.Supplier;
 
 /**
- * Этап 14: защита «платёжного шлюза» (и любых зависимостей, которые
- * вызывает consumer) от перегрузки. Две независимые защиты,
- * последовательно:
+ * ЗАГЛУШКА (ветка learn, P5b): защита «платёжного шлюза» вырезана —
+ * вернётся в задаче 32 (rate limiter + circuit breaker).
  *
- * <pre>
- *   consumer-поток -> [rate limiter] -> [circuit breaker] -> шлюз
- *                       замедляет          отказывает сразу,
- *                       до лимита          когда шлюз «лежит»
- * </pre>
+ * <p>Эталон (тег reference/v1.0):
+ * <pre>git show reference/v1.0:payment-service/src/main/java/com/example/mq/payment/resilience/GatewayResilience.java</pre>
  *
- * <ul>
- *   <li><b>Rate limiter</b> (token bucket) — ограничение СКОРОСТИ: даже
- *       при бесконечном потоке событий шлюз получает не более
- *       permits-per-second. Избыток копируется в брокере (backpressure),
- *       а не превращается в перегрузку шлюза/БД.</li>
- *   <li><b>Circuit breaker</b> — ограничение ПОПЫТОК при сбое: после
- *       порога сбоев в пределах окна — OPEN: все вызовы fast-fail
- *       ({@link CircuitBreakerOpenException} — это TransientException,
- *       поэтому сообщение уйдёт в bounded retry consumer'а и повторная
- *       попытка ляжет после cooldown). Шлюз получает не «град retry»,
- *       а одну half-open-пробу.</li>
- * </ul>
+ * <p>Было в эталоне: {@code protect(call)} — последовательность
+ * rate limit (token bucket, замедляет до permits-per-second) ->
+ * circuit breaker (fast-fail при пороге сбоев,cooldown, half-open пробы)
+ * -> вызов шлюза; метрики mq.consumer.rate-limit.wait /
+ * mq.circuit-breaker.state / mq.circuit-breaker.rejected.
  *
- * <p>Почему обе, а не одна: лимитер работает при НАГРУЗКЕ (шлюз жив,
- * но медленный), breaker — при СБОЕ (шлюз мёртв). Вместе это
- * «не давить живого» + «не добивать мёртвого».
- *
- * <p>Настройки — {@code app.mq.rate-limit.*} и {@code app.mq.circuit-breaker.*}
- * (по умолчанию выключены; payment-service включает в Kafka-режиме).
- * Метрики: {@code mq.consumer.rate-limit.wait} (сколько consumer ждал
- * лимит), {@code mq.circuit-breaker.state} (gauge) и
- * {@code mq.circuit-breaker.rejected} (counter fail-fast отказов).
+ * <p>Заглушка: защита НЕ включается — шлюз вызывается напрямую
+ * ({@link #protect(Supplier)} — pass-through), бёны rateLimiter/circuitBreaker
+ * — DISABLED (SimulatorController /status работает: enabled=false,
+ * state=CLOSED, rejected=0). Базовый поток «шлюз ok/decline» (этап 3)
+ * не меняется — resilience в задаче 32 добавит ограничение скорости
+ * и fail-fast при сбое.
  */
 @Component
 public class GatewayResilience {
 
-    private final RateLimiter rateLimiter;
-    private final CircuitBreaker circuitBreaker;
-    private final ConsumerMetrics consumerMetrics;
+    private final RateLimiter rateLimiter = RateLimiter.DISABLED;
+    private final CircuitBreaker circuitBreaker = CircuitBreaker.DISABLED;
     private final String breakerName;
 
     public GatewayResilience(MqProperties props, MeterRegistry registry,
                              ConsumerMetrics consumerMetrics) {
-        MqProperties.RateLimit rl = props.getRateLimit();
-        MqProperties.CircuitBreaker cb = props.getCircuitBreaker();
-
-        this.rateLimiter = rl.isEnabled()
-                ? new RateLimiter(rl.getPermitsPerSecond(), rl.getBurstCapacity())
-                : RateLimiter.DISABLED;
-
-        this.breakerName = cb.getName();
-        this.circuitBreaker = cb.isEnabled()
-                ? new CircuitBreaker(new CircuitBreaker.Config(
-                        cb.getFailureThreshold(),
-                        cb.getFailureWindow(),
-                        cb.getOpenDuration(),
-                        cb.getHalfOpenPermits(),
-                        CircuitBreaker.Config.defaults().isFailure()),
-                        System::currentTimeMillis,
-                        registry,
-                        cb.getName())
-                : CircuitBreaker.DISABLED;
-        this.consumerMetrics = consumerMetrics;
+        // заглушка: задача 32 — собрать лимитер из app.mq.rate-limit.*
+        // и breaker из app.mq.circuit-breaker.* (по умолчанию выключены;
+        // payment-service включает в Kafka-режиме)
+        this.breakerName = props.getCircuitBreaker().getName();
     }
 
     /**
-     * Выполнить вызов к шлюзу под защитой: rate limit -> breaker.
+     * Выполнить вызов к шлюзу «под защитой».
      *
-     * @throws CircuitBreakerOpenException breaker OPEN — вызов к шлюзу
-     *                                     НЕ выполнялся (fail fast);
-     *                                     это TransientException, значит
-     *                                     pipeline повторит с backoff
+     * <p>Заглушка: защита вырезана (задача 32) — вызов идёт напрямую,
+     * без лимитирования и fail-fast.
      */
     public <T> T protect(Supplier<T> call) {
-        long waited = rateLimiter.acquire();
-        if (waited > 0) {
-            consumerMetrics.recordRateLimitWait(waited);
-        }
-        // breaker сам пишет mq.circuit-breaker.rejected (source of truth)
-        return circuitBreaker.call(call);
+        // заглушка: задача 32 — [rate limiter] -> [circuit breaker] -> шлюз
+        return call.get();
     }
 
     /** Для метрик/контроллера состояния/тестов. */

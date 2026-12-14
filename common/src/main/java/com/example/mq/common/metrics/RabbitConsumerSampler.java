@@ -1,75 +1,39 @@
 package com.example.mq.common.metrics;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import org.springframework.amqp.rabbit.connection.Connection;
 import org.springframework.amqp.rabbit.connection.ConnectionFactory;
-import org.springframework.amqp.rabbit.listener.SimpleMessageListenerContainer;
 import org.springframework.amqp.rabbit.listener.RabbitListenerEndpointRegistry;
 import org.springframework.scheduling.annotation.Scheduled;
 
-import java.io.IOException;
 import java.util.List;
 
 /**
- * Этап 8E: периодическая выборка метрик RabbitMQ-side:
+ * ЗАГЛУШКА (ветка learn, P5b): выборка метрик RabbitMQ-side вырезана —
+ * вернётся в задаче 26 (mq.queue.depth, mq.consumer.active).
  *
- * <ul>
- *   <li>{@code mq.queue.depth} — сколько READY-сообщений в очередях сервиса
- *       (AMQP-аналог consumer lag: брокер уже доставил producer'у, а
- *       consumer ещё не взял/не подтвердил). Измеряется напрямую через
- *       AMQP-протокол ({@code Channel.messageCount}) — без management API;</li>
- *   <li>{@code mq.consumer.active} — сколько потоков-consumer'ов
- *       listener-контейнера реально активны (Spring поднимает до
- *       max-concurrency при нагрузке).</li>
- * </ul>
+ * <p>Эталон (тег reference/v1.0):
+ * <pre>git show reference/v1.0:common/src/main/java/com/example/mq/common/metrics/RabbitConsumerSampler.java</pre>
  *
- * <p>Бэны создаются RabbitConfig'ом сервиса (список очередей — знание
- * сервиса), {@code @Scheduled} — через {@code @EnableScheduling} там же.
- * Брокер недоступен — WARN, метрика держит последнее значение.
+ * <p>Было в эталоне: {@code @Scheduled} выборка глубины очередей
+ * (Channel.messageCount, AMQP — без management API) и числа активных
+ * потоков listener-контейнера в {@link ConsumerMetrics}.
+ *
+ * <p>Заглушка сохраняет публичный API (бёны в RabbitConfig'ах сервисов),
+ * не ходит в брокер: {@link #sample()} бросает UnsupportedOperationException.
  */
 public class RabbitConsumerSampler {
-
-    private static final Logger log = LoggerFactory.getLogger(RabbitConsumerSampler.class);
-
-    private final ConnectionFactory connectionFactory;
-    private final RabbitListenerEndpointRegistry registry;
-    private final List<String> queues;
-    private final ConsumerMetrics metrics;
 
     public RabbitConsumerSampler(ConnectionFactory connectionFactory,
                                  RabbitListenerEndpointRegistry registry,
                                  List<String> queues,
                                  ConsumerMetrics metrics) {
-        this.connectionFactory = connectionFactory;
-        this.registry = registry;
-        this.queues = List.copyOf(queues);
-        this.metrics = metrics;
+        // заглушка: в брокер не ходим
     }
 
     /** Одна выборка: глубина очередей + активные consumer'ы. */
     @Scheduled(fixedDelayString = "${app.mq.metrics.sampler-interval:15000}",
             initialDelayString = "${app.mq.metrics.sampler-interval:15000}")
     public void sample() {
-        int active = 0;
-        for (String queue : queues) {
-            var container = registry.getListenerContainer(queue);
-            if (container instanceof SimpleMessageListenerContainer simple) {
-                active += simple.getActiveConsumerCount();
-            }
-        }
-        metrics.setActiveConsumers(active);
-
-        try (Connection connection = connectionFactory.createConnection();
-             com.rabbitmq.client.Channel channel = connection.createChannel(false)) {
-            for (String queue : queues) {
-                metrics.setQueueDepth(queue, channel.messageCount(queue));
-            }
-        } catch (IOException | java.util.concurrent.TimeoutException | RuntimeException e) {
-            // Брокер временно недоступен — глубина сохранит последнее
-            // значение; sampler продолжит выборку в следующем интервале.
-            log.warn("RabbitMQ queue depth sampling failed (will retry next interval): {}",
-                    e.toString());
-        }
+        throw new UnsupportedOperationException(
+                "задача 26: выборка mq.queue.depth / mq.consumer.active (RabbitMQ)");
     }
 }

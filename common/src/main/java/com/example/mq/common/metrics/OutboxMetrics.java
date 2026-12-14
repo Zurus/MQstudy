@@ -1,149 +1,93 @@
 package com.example.mq.common.metrics;
 
-import io.micrometer.core.instrument.Counter;
-import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 
 import java.time.Instant;
 import java.util.function.Supplier;
 
 /**
- * Этап 8F (recovery): метрики восстановления OUTBOX (order-service, Kafka-режим).
+ * ЗАГЛУШКА (ветка learn, P5b): метрики восстановления outbox вырезаны —
+ * вернутся в задаче 24.
  *
- * <p>Outbox — главное «место, где живёт событие, пока брокер/relay не
- * доставили его». Метрики отвечают на вопросы оператора (см. RUNBOOK-8F):
- * <ul>
- *   <li>«скопилось ли что-то необработанное?» —
- *       {@code mq.outbox.pending} (gauge), {@code mq.outbox.failed} (gauge);</li>
- *   <li>«relay жив и публикует?» — {@code mq.outbox.last.publish.seconds}
- *       (gauge, epoch-секунды последнего успешного publish; 0 = ещё не
- *       публиковал) и {@code mq.outbox.publish.failures} (counter, неудачные
- *       публикации relay — рост при сбое брокера);</li>
- *   <li>«что сделал replay?» — {@code mq.outbox.replay.operations} /
- *       {@code mq.outbox.replay.records} / {@code mq.outbox.replay.failed}
- *       (counters: вызовов / опубликованных записей / упавших).</li>
- * </ul>
+ * <p>Эталон (тег reference/v1.0):
+ * <pre>git show reference/v1.0:common/src/main/java/com/example/mq/common/metrics/OutboxMetrics.java</pre>
  *
- * <p>Gauge'и pending/failed сервис регистрирует сам
- * (у него есть доступ к репозиторию; common не знает таблицу outbox):
- * {@link #registerPendingGauge(Supplier)} / {@link #registerFailedGauge(Supplier)}.
- * Supplier вызывается на каждый scrape — если БД в этот момент недоступна,
- * supplier возвращает null и gauge временно «нет значения» (это и есть
- * сигнал «БД лежит»).
+ * <p>Было в эталоне: счётчики mq.outbox.publish.failures / replay.operations /
+ * replay.records / replay.failed + gauge'и mq.outbox.pending / mq.outbox.failed /
+ * mq.outbox.last-publish.at (супpliers ходили в БД при каждом scrape).
+ *
+ * <p>Заглушка сохраняет публичный API (бёны OutboxMetrics в KafkaConfig,
+ * OutboxRelay, OutboxRecoveryStatus компилируются без изменений),
+ * записи и gauge-регистрации — no-op, чтение — нулевые значения.
  */
 public class OutboxMetrics {
 
-    private final MeterRegistry registry;
-
-    /** Epoch-секунды последнего успешного publish (0 = никогда). */
-    private final java.util.concurrent.atomic.AtomicLong lastPublishEpochSeconds =
-            new java.util.concurrent.atomic.AtomicLong(0);
-
-    private final Counter replayOperations;
-    private final Counter replayRecords;
-    private final Counter replayFailed;
-    private final Counter publishFailures;
-
     public OutboxMetrics(MeterRegistry registry) {
-        this.registry = registry;
-        this.replayOperations = Counter.builder("mq.outbox.replay.operations")
-                .description("Outbox replay operations invoked (operator)")
-                .register(registry);
-        this.replayRecords = Counter.builder("mq.outbox.replay.records")
-                .description("Outbox records republished during replay")
-                .register(registry);
-        this.replayFailed = Counter.builder("mq.outbox.replay.failed")
-                .description("Outbox records that could not be republished")
-                .register(registry);
-        this.publishFailures = Counter.builder("mq.outbox.publish.failures")
-                .description("Relay publish failures (broker did not confirm)")
-                .register(registry);
+        // заглушка: задача 24 — счётчики mq.outbox.*
     }
 
-    // ============================ ЗАПИСЬ (relay / replayer) ============================
-
-    /** Relay: публикация не подтверждена брокером (повтор с backoff/FAILED). */
+    /** Непродублированная запись в outbox (рестарт посреди транзакции). */
     public void recordPublishFailure() {
-        publishFailures.increment();
+        // заглушка: задача 24
     }
 
-    /** Relay или replayer: брокер подтвердил публикацию. */
+    /** Успешная публикация записи relay'ем. */
     public void recordPublishSuccess() {
-        lastPublishEpochSeconds.set(Instant.now().getEpochSecond());
+        // заглушка: задача 24
     }
 
-    /** Вызвана операция replay (POST /internal/outbox/replay). */
+    /** Операция replay (один запрос /internal/outbox/replay). */
     public void recordReplayOperation() {
-        replayOperations.increment();
+        // заглушка: задача 24
     }
 
-    /** Запись reпубликована из outbox в Kafka. */
+    /** Одна запись, перепубликованная replay'ем. */
     public void recordReplayRecord() {
-        replayRecords.increment();
+        // заглушка: задача 24
     }
 
-    /** Запись не удалось reпубликовать (брокер/пайдлоад). */
+    /** Запись, которую replay НЕ смог перепубликовать (остаётся FAILED). */
     public void recordReplayFailure() {
-        replayFailed.increment();
+        // заглушка: задача 24
     }
 
-    // ============================ GAUGE'И ============================
-
-    /**
-     * Регистрация gauge {@code mq.outbox.pending} (сколько записей ждёт
-     * публикации). Supplier — запрос к БД; null = БД недоступна.
-     */
+    /** Gauge mq.outbox.pending: count PENDING (null, если БД недоступна). */
     public void registerPendingGauge(Supplier<Long> pendingSupplier) {
-        Gauge.builder("mq.outbox.pending", () -> {
-            Long v = pendingSupplier.get();
-            return v == null ? null : v.doubleValue();
-        })
-                .description("Outbox records waiting for publish (PENDING)")
-                .register(registry);
+        // заглушка: задача 24
     }
 
-    /** Регистрация gauge {@code mq.outbox.failed} (FAILED-записей — требуют внимания). */
+    /** Gauge mq.outbox.failed: count FAILED (null, если БД недоступна). */
     public void registerFailedGauge(Supplier<Long> failedSupplier) {
-        Gauge.builder("mq.outbox.failed", () -> {
-            Long v = failedSupplier.get();
-            return v == null ? null : v.doubleValue();
-        })
-                .description("Outbox records in FAILED state (need operator action)")
-                .register(registry);
+        // заглушка: задача 24
     }
 
-    /**
-     * Регистрация gauge {@code mq.outbox.last.publish.seconds}
-     * (epoch-секунды последнего успешного publish).
-     */
+    /** Gauge mq.outbox.last-publish.at: время последней публикации (epoch-мс). */
     public void registerLastPublishGauge() {
-        Gauge.builder("mq.outbox.last.publish.seconds", lastPublishEpochSeconds,
-                java.util.concurrent.atomic.AtomicLong::doubleValue)
-                .description("Epoch seconds of the last successful outbox publish (0 = never)")
-                .register(registry);
+        // заглушка: задача 24
     }
 
-    // ============================ ЧТЕНИЕ (REST /internal/outbox/status) ============================
-
+    /** Всего операций replay с запуска. */
     public long replayOperations() {
-        return (long) replayOperations.count();
+        return 0;
     }
 
+    /** Всего записей, перепубликованных replay'ем. */
     public long replayRecords() {
-        return (long) replayRecords.count();
+        return 0;
     }
 
+    /** Всего записей, не перепубликованных replay'ем. */
     public long replayFailed() {
-        return (long) replayFailed.count();
+        return 0;
     }
 
+    /** Всего неудачных попыток публикации relay'ем. */
     public long publishFailures() {
-        return (long) publishFailures.count();
+        return 0;
     }
 
-    /** Момент последнего успешного publish (null — если публикаций не было). */
+    /** Время последней успешной публикации (null, если relay ещё не публиковал). */
     public Instant lastPublishAt() {
-        long epoch = lastPublishEpochSeconds.get();
-        return epoch == 0 ? null : Instant.ofEpochSecond(epoch);
+        return null;
     }
 }
