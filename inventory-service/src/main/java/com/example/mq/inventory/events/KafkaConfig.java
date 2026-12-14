@@ -3,13 +3,12 @@ package com.example.mq.inventory.events;
 import com.example.mq.common.KafkaConstants;
 import com.example.mq.common.MqProperties;
 import com.example.mq.common.dlq.DlqMetrics;
-import com.example.mq.common.dlq.DlqReplayer;
 import com.example.mq.common.dlq.KafkaConsumerPipeline;
 import com.example.mq.common.dlq.KafkaDlqConfig;
 import com.example.mq.common.metrics.ConsumerMetrics;
-import com.example.mq.common.metrics.KafkaLagSampler;
 import com.example.mq.common.metrics.ProducerMetrics;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.common.serialization.StringDeserializer;
@@ -20,9 +19,9 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
-import org.springframework.scheduling.annotation.EnableScheduling;
 import org.springframework.kafka.annotation.EnableKafka;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
+import org.springframework.kafka.config.KafkaListenerContainerFactory;
 import org.springframework.kafka.core.ConsumerFactory;
 import org.springframework.kafka.core.DefaultKafkaConsumerFactory;
 import org.springframework.kafka.core.DefaultKafkaProducerFactory;
@@ -32,43 +31,49 @@ import org.springframework.kafka.listener.ContainerProperties;
 
 import java.util.HashMap;
 import java.util.Map;
-import java.util.Set;
-
-import io.micrometer.core.instrument.MeterRegistry;
 
 /**
- * Kafka-настройки inventory-service (этап 8, saga) — создаются ТОЛЬКО при
- * {@code app.kafka.enabled=true} (профиль "kafka").
+ * ЗАГЛУШКА (ветка learn, P4): Kafka-настройки inventory-service вырезаны —
+ * вернутся в задачах 10/13/14 (Kafka) и 24–28 (надёжность Kafka-режима).
  *
- * <p>inventory-service:
+ * <p>Эталон (тег reference/v1.0):
+ * <pre>git show reference/v1.0:inventory-service/src/main/java/com/example/mq/inventory/events/KafkaConfig.java</pre>
+ *
+ * <p>inventory-service: consumer — payments.events (group
+ * inventory-group, задача 12), producer — inventory.events (key =
+ * orderId). Топики создаёт order-service (single source of truth) —
+ * NewTopic-бёнов здесь нет, как и в эталоне.
+ *
+ * <p>Что сохранено (нужно сохранившимся до P5 компонентам):
  * <ul>
- *   <li><b>consumer</b> — topic {@code payments.events} (consumer group
- *       {@code inventory-group}): PaymentCompleted -> резерв товара ->
- *       InventoryReserved/InventoryFailed (см.
- *       {@link KafkaPaymentsEventsListener});</li>
- *   <li><b>producer</b> — topic {@code inventory.events} (key = orderId,
- *       заголовок x-event-type): см. {@link KafkaInventoryEventPublisher}.</li>
+ *   <li>MqProperties + @Import(KafkaDlqConfig) — каркас Kafka-режима
+ *       (задача 10);</li>
+ *   <li>producer-инфраструктура (acks=all, idempotent) и ProducerMetrics —
+ *       KafkaInventoryEventPublisher (задача 19, P5) публикует
+ *       InventoryReserved/InventoryFailed в inventory.events через
+ *       KafkaTemplate;</li>
+ *   <li>consumer-инфраструктура (ручной offset: enable.auto.commit=false,
+ *       AckMode.MANUAL — эталон задачи 13; read_committed — задача 13) —
+ *       нужен KafkaPaymentsEventsListener (задача 19, P5);</li>
+ *   <li>ConsumerMetrics + бён paymentsEventsPipeline — тот же
+ *       KafkaPaymentsEventsListener; класс KafkaConsumerPipeline пока
+ *       заглушка (задача 14), первый вызов process(...) бросит
+ *       UnsupportedOperationException.</li>
  * </ul>
  *
- * <p>Ручное управление offset: {@code enable.auto.commit=false} +
- * {@code AckMode.MANUAL} — offset коммитится только после успешной
- * обработки (explicit ack в listener'е). Retry — bounded, в памяти
- * listener'а (app.mq.retry), затем DLT (payments.events.dlt) — см.
- * README «Этап 8: почему нет бесконечного retry».
- *
- * <p>Топики создаёт order-service (KafkaAdmin, single source of truth для
- * Kafka-топологии) — здесь NewTopic-бинёв нет, как и у payment-service.
+ * <p>Чего нет пока (было в эталоне): KafkaLagSampler
+ * paymentsEventsLagSampler (задача 26), DlqReplayer
+ * paymentsEventsDltReplayer (задача 28).
  */
 @Configuration
-@EnableKafka
-@EnableScheduling // Этап 9: KafkaLagSampler (mq.consumer.lag) — @Scheduled-метод
+@EnableKafka // KafkaPaymentsEventsListener (задача 19, P5) — @KafkaListener
 @ConditionalOnProperty(prefix = "app.kafka", name = "enabled", havingValue = "true")
 // MqProperties регистрируется здесь, а не только в RabbitConfig: в Kafka-
-// режиме RabbitConfig выключен, а MqProperties нужен Kafka-listener'у
+// режиме RabbitConfig выключен, а MqProperties нужен listener'у
 // (in-memory retry) и publisher'у (acks=all, таймаут).
 @EnableConfigurationProperties(MqProperties.class)
-// Этап 8C: общая DLQ-поддержка (метрики + replay-контроллер из common);
-// DlqReplayer для DLT этого сервиса — бён ниже.
+// Этап 8C: общая DLQ-поддержка из common (в эталоне — метрики + replay-
+// контроллеры; в заглушке P4 — DlqMetrics/MeterRegistry, см. KafkaDlqConfig).
 @Import(KafkaDlqConfig.class)
 public class KafkaConfig {
 
@@ -102,6 +107,12 @@ public class KafkaConfig {
         return new DefaultKafkaProducerFactory<>(props);
     }
 
+    /**
+     * Consumer: ручное управление offset (enable.auto.commit=false +
+     * AckMode.MANUAL в container factory) — эталон задачи 13;
+     * read_committed — задача 13. Нужен KafkaPaymentsEventsListener
+     * (задача 19, P5).
+     */
     @Bean
     public ConsumerFactory<String, String> kafkaConsumerFactory(
             @Value("${spring.kafka.bootstrap-servers}") String bootstrapServers,
@@ -127,7 +138,7 @@ public class KafkaConfig {
     }
 
     @Bean
-    public org.springframework.kafka.config.KafkaListenerContainerFactory<?> kafkaListenerContainerFactory(
+    public KafkaListenerContainerFactory<?> kafkaListenerContainerFactory(
             ConsumerFactory<String, String> consumerFactory) {
         ConcurrentKafkaListenerContainerFactory<String, String> factory =
                 new ConcurrentKafkaListenerContainerFactory<>();
@@ -137,36 +148,24 @@ public class KafkaConfig {
         return factory;
     }
 
-    // ==================== Этап 8C: DLQ pipeline + replay ====================
-
-    /** Этап 9: метрики consumer'а (mq.consumer.*) — один экземпляр на сервис. */
+    /** Метрики consumer'а (mq.consumer.*) — бён pipeline (KafkaPaymentsEventsListener, задача 19, P5). */
     @Bean
     public ConsumerMetrics consumerMetrics(MeterRegistry registry) {
         return new ConsumerMetrics(registry, "inventory-service");
     }
 
-    /** Этап 9: метрики продюсера (mq.producer.messages.sent). */
+    /** Метрики продюсера (mq.producer.messages.sent) — KafkaInventoryEventPublisher (задача 19, P5). */
     @Bean
     public ProducerMetrics producerMetrics(MeterRegistry registry) {
         return new ProducerMetrics(registry, "inventory-service");
     }
 
     /**
-     * Этап 9: лаг группы inventory-group по payments.events (mq.consumer.lag).
-     * Reader-only клиент KafkaLagSampler.
-     */
-    @Bean
-    public KafkaLagSampler kafkaLagSampler(
-            @Value("${spring.kafka.bootstrap-servers}") String bootstrapServers,
-            ConsumerMetrics metrics) {
-        return new KafkaLagSampler(bootstrapServers, KafkaConstants.INVENTORY_CONSUMER_GROUP,
-                Set.of(KafkaConstants.PAYMENTS_EVENTS_TOPIC), metrics);
-    }
-
-    /**
      * Общая линия обработки Kafka-сообщения (poison/DLQ/bounded retry);
-     * DLT — {@code payments.events.dlt} (единственный consumer inventory-
-     * service читает payments.events).
+     * DLT — payments.events.dlt (единственный consumer inventory-service
+     * читает payments.events). Класс KafkaConsumerPipeline — заглушка
+     * (задача 14): бён создаётся, первый вызов process(...) бросит
+     * UnsupportedOperationException.
      */
     @Bean
     public KafkaConsumerPipeline kafkaConsumerPipeline(KafkaTemplate<String, String> kafka,
@@ -179,17 +178,5 @@ public class KafkaConfig {
                 KafkaConstants.PAYMENTS_EVENTS_DLT, objectMapper,
                 // Этап 12: JSON Schema (локальный аналог Schema Registry)
                 com.example.mq.common.contract.EventSchemaRegistry.defaultRegistry());
-    }
-
-    /** Инспекция/replay DLT payments.events.dlt (см. DlqReplayer). */
-    @Bean(destroyMethod = "close")
-    public DlqReplayer paymentsEventsDltReplayer(
-            @Value("${spring.kafka.bootstrap-servers}") String bootstrapServers,
-            KafkaTemplate<String, String> kafka,
-            DlqMetrics metrics,
-            ObjectMapper objectMapper,
-            MqProperties properties) {
-        return new DlqReplayer(bootstrapServers, KafkaConstants.PAYMENTS_EVENTS_DLT, kafka,
-                metrics, objectMapper, properties.getConfirmTimeout());
     }
 }

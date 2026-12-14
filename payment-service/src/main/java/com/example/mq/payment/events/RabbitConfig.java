@@ -1,8 +1,11 @@
 package com.example.mq.payment.events;
 
 import com.example.mq.common.MqProperties;
+import com.example.mq.common.metrics.ConsumerMetrics;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 /**
@@ -16,10 +19,21 @@ import org.springframework.context.annotation.Configuration;
  *
  * <p>Чего нет пока (было в эталоне): @Import(RabbitTopology), бёны
  * Jackson2JsonMessageConverter, RabbitTemplate, ConfirmingPublisher,
- * ProducerMetrics, ConsumerMetrics, RabbitConsumerSampler, @EnableScheduling.
+ * ProducerMetrics, RabbitConsumerSampler, @EnableScheduling.
+ *
+ * <p>Что сохранено: MqProperties (listener'ы/publisher требуют) и
+ * ConsumerMetrics — GatewayResilience (задачи 25/27, P5) — безусловный
+ * @Component, требующий его в обоих режимах (в эталоне бён был в этом
+ * классе и в KafkaConfig).
  */
 @Configuration
 @EnableConfigurationProperties(MqProperties.class)
 @ConditionalOnProperty(prefix = "app.rabbitmq", name = "enabled", havingValue = "true", matchIfMissing = true)
 public class RabbitConfig {
+
+    /** Метрики consumer'а (mq.consumer.*) — GatewayResilience (задачи 25/27, P5). */
+    @Bean
+    public ConsumerMetrics consumerMetrics(MeterRegistry registry) {
+        return new ConsumerMetrics(registry, "payment-service");
+    }
 }

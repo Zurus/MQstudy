@@ -1,32 +1,33 @@
 package com.example.mq.common.dlq;
 
-import com.example.mq.common.metrics.RecoveryMetrics;
-import com.example.mq.common.recovery.RecoveryController;
-import com.example.mq.common.recovery.RecoveryStatusProvider;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
 
-import java.util.List;
-
 /**
- * Этап 8C: общая Kafka-DLQ-поддержка (метрики + replay-контроллер),
- * подключается каждым Kafka-сервисом через {@code @Import} в его
- * KafkaConfig (сервисы не сканируют пакет common).
+ * ЗАГЛУШКА (ветка learn, P4): общая DLQ-поддержка (REST /internal/dlq и
+ * /internal/recovery, метрики recovery) вырезана — вернётся в задаче 28.
  *
- * <p>Создаётся ТОЛЬКО при {@code app.kafka.enabled=true}. Бёны DlqReplayer
- * (по одному на DLT-топик сервиса) каждый сервис объявляет сам в своём
- * KafkaConfig — common не знает, какие DLT-топики нужны конкретному сервису.
+ * <p>Эталон (тег reference/v1.0):
+ * <pre>git show reference/v1.0:common/src/main/java/com/example/mq/common/dlq/KafkaDlqConfig.java</pre>
  *
- * <p>MeterRegistry: если сервис уже даёт реестр (actuator —
- * spring-boot-starter-actuator в kafka-режиме), берётся он; иначе —
- * SimpleMeterRegistry (метрики доступны через /internal/dlq/metrics).
+ * <p>Подключается каждым Kafka-сервисом через {@code @Import} в его
+ * KafkaConfig (задача 10).
+ *
+ * <p>Что сохранено: {@link #dlqMetrics} — нужен бёнам KafkaConsumerPipeline
+ * в сервисах (бёны задач 10/14; класс pipeline пока заглушка, но бёны
+ * собираются). {@link #mqMeterRegistry} — запасной MeterRegistry, когда
+ * actuator-автонастройка не дала его.
+ *
+ * <p>Чего нет пока (было в эталоне): бёны {@code dlqReplayController}
+ * ({@link DlqReplayController}, GET/POST /internal/dlq/...),
+ * {@code recoveryMetrics} (com.example.mq.common.metrics.RecoveryMetrics) и
+ * {@code recoveryController}
+ * (com.example.mq.common.recovery.RecoveryController, GET /internal/recovery) — задача 28.
  */
 @Configuration
 @ConditionalOnProperty(prefix = "app.kafka", name = "enabled", havingValue = "true")
@@ -38,38 +39,10 @@ public class KafkaDlqConfig {
         return new SimpleMeterRegistry();
     }
 
+    /** Метрики DLT (mq.dlq.*) — нужен бёнам pipeline в сервисах. */
     @Bean
     @ConditionalOnMissingBean
     public DlqMetrics dlqMetrics(MeterRegistry registry) {
         return new DlqMetrics(registry);
-    }
-
-    @Bean
-    public DlqReplayController dlqReplayController(List<DlqReplayer> replayers,
-                                                   DlqMetrics metrics) {
-        return new DlqReplayController(replayers, metrics);
-    }
-
-    // ==================== Этап 8F: recovery ====================
-
-    /** Метрики восстановления процесса (starts/uptime); создаётся раз на процесс. */
-    @Bean
-    @ConditionalOnMissingBean
-    public RecoveryMetrics recoveryMetrics(MeterRegistry registry) {
-        return new RecoveryMetrics(registry);
-    }
-
-    /**
-     * Сводка восстановления GET /internal/recovery: процесс + размеры DLT
-     * (DlqMetrics, если есть) + компоненты сервиса (RecoveryStatusProvider —
-     * например outbox в order-service). Пустой список провайдеров допустим.
-     */
-    @Bean
-    @ConditionalOnMissingBean
-    public RecoveryController recoveryController(RecoveryMetrics recoveryMetrics,
-                                                 ObjectProvider<DlqMetrics> dlqMetrics,
-                                                 List<RecoveryStatusProvider> providers,
-                                                 Environment environment) {
-        return new RecoveryController(recoveryMetrics, dlqMetrics, providers, environment);
     }
 }

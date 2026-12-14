@@ -3,21 +3,15 @@ package com.example.mq.order.events;
 import com.example.mq.common.KafkaConstants;
 import com.example.mq.common.MqProperties;
 import com.example.mq.common.dlq.DlqMetrics;
-import com.example.mq.common.dlq.DlqReplayer;
 import com.example.mq.common.dlq.KafkaConsumerPipeline;
-import com.example.mq.common.metrics.ConsumerMetrics;
-import com.example.mq.common.metrics.KafkaLagSampler;
-import com.example.mq.common.metrics.ProducerMetrics;
 import com.example.mq.common.dlq.KafkaDlqConfig;
+import com.example.mq.common.metrics.ConsumerMetrics;
 import com.example.mq.common.metrics.OutboxMetrics;
-import com.example.mq.order.outbox.OrderEventSender;
 import com.example.mq.order.outbox.OutboxProperties;
-import com.example.mq.order.outbox.OutboxReplayer;
-import com.example.mq.order.outbox.OutboxStatus;
 import com.example.mq.order.persistence.OutboxEntryRepository;
+import com.example.mq.order.outbox.OutboxStatus;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.MeterRegistry;
-import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.common.serialization.StringDeserializer;
@@ -35,7 +29,6 @@ import org.springframework.kafka.config.KafkaListenerContainerFactory;
 import org.springframework.kafka.core.ConsumerFactory;
 import org.springframework.kafka.core.DefaultKafkaConsumerFactory;
 import org.springframework.kafka.core.DefaultKafkaProducerFactory;
-import org.springframework.kafka.core.KafkaAdmin;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.core.ProducerFactory;
 import org.springframework.kafka.listener.ContainerProperties;
@@ -44,91 +37,57 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.HashMap;
 import java.util.Map;
-import java.util.Set;
 
 /**
- * Kafka-настройки order-service (этап 5) — ТОЛЬКО при
- * {@code app.kafka.enabled=true} (профиль "kafka").
+ * ЗАГЛУШКА (ветка learn, P4): Kafka-настройки order-service вырезаны —
+ * вернутся в задачах 10–14 (Kafka) и 24–28 (надёжность Kafka-режима).
+ *
+ * <p>Эталон (тег reference/v1.0):
+ * <pre>git show reference/v1.0:order-service/src/main/java/com/example/mq/order/events/KafkaConfig.java</pre>
  *
  * <p>order-service — single source of truth для Kafka-топологии (аналог
- * RabbitTopology из common): KafkaAdmin создаёт топики:
- * <ul>
- *   <li>{@code orders.events} (3 партиции, key=orderId),</li>
- *   <li>{@code payments.events} (3 партиции, key=orderId),</li>
- *   <li>этап 8: {@code inventory.events} (3 партиции, key=orderId),</li>
- *   <li>DLT: {@code orders.events.dlt}, {@code payments.events.dlt},
- *       этап 8: {@code inventory.events.dlt} (1 партиция).</li>
- * </ul>
- * payment-service KafkaAdmin НЕ включает — не создаёт топики сам.
+ * RabbitTopology из common): в эталоне KafkaAdmin создаёт топики
+ * orders.events / payments.events / inventory.events (3 партиции,
+ * key=orderId) + DLT (1 партиция) — задачи 10/11.
  *
- * <p>Consumer: ручное управление offset (enable.auto.commit=false,
- * AckMode.MANUAL) — см. KafkaConfig payment-service.
+ * <p>Что сохранено (нужно сохранившимся до P5 компонентам):
+ * <ul>
+ *   <li>MqProperties + OutboxProperties (см. KafkaModeContextSmokeTest),
+ *       @Import(KafkaDlqConfig) — каркас Kafka-режима (задача 10);</li>
+ *   <li>producer-инфраструктура (acks=all, idempotent, transactional.id-
+ *       префикс) и Kafka-транзакции — OutboxRelay (задача 17, P5) ходит
+ *       в брокер через KafkaTemplate + Optional TransactionTemplate
+ *       (задача 30, P5);</li>
+ *   <li>consumer-инфраструктура (ручной offset: enable.auto.commit=false,
+ *       AckMode.MANUAL; read_committed — задача 13, эталон) — нужна
+ *       saga-listener'ам (задача 19, P5: KafkaPaymentsEventsListener,
+ *       KafkaInventoryEventsListener);</li>
+ *   <li>бёны pipeline (paymentsEventsPipeline / inventoryEventsPipeline) —
+ *       те же saga-listener'ы; класс KafkaConsumerPipeline пока заглушка
+ *       (задача 14), сам вызов pipeline.process(...) бросит
+ *       UnsupportedOperationException;</li>
+ *   <li>OutboxMetrics — OutboxRelay + OutboxRecoveryStatus (задачи 17/28,
+ *       P5); SagaMetrics — OrderService.</li>
+ * </ul>
+ *
+ * <p>Чего нет пока (было в эталоне): KafkaAdmin + бёны NewTopic (задача
+ * 11), ProducerMetrics (задача 10 — KafkaOrderEventPublisher пока
+ * заглушка), KafkaLagSampler paymentsEventsLagSampler /
+ * inventoryEventsLagSampler (задача 26), DlqReplayer'ы
+ * paymentsEventsDltReplayer / inventoryEventsDltReplayer (задача 28),
+ * OutboxReplayer outboxReplayer (задача 28).
  */
 @Configuration
 @EnableKafka
-@EnableScheduling // Этап 9: KafkaLagSampler (mq.consumer.lag) — @Scheduled-метод
+@EnableScheduling // OutboxRelay (задача 17, P5): @Scheduled-опрос outbox
 @ConditionalOnProperty(prefix = "app.kafka", name = "enabled", havingValue = "true")
 // Этап 7: MqProperties здесь, а не только в RabbitConfig — в Kafka-режиме
 // RabbitConfig выключен, а MqProperties нужен и Kafka-publisher'у/relay'ю.
 @EnableConfigurationProperties({MqProperties.class, OutboxProperties.class})
-// Этап 8C: общая DLQ-поддержка (метрики + replay-контроллер из common);
-// order-service — consumer для ДВУХ тописов (payments.events, inventory.events),
-// поэтому два DlqReplayer'а (по одному на DLT-топик).
+// Этап 8C: общая DLQ-поддержка из common (в эталоне — метрики + replay-
+// контроллеры; в заглушке P4 — DlqMetrics/MeterRegistry, см. KafkaDlqConfig).
 @Import(KafkaDlqConfig.class)
 public class KafkaConfig {
-
-    static final int EVENTS_PARTITIONS = 3;
-    static final short REPLICATION = 1;
-
-    /**
-     * KafkaAdmin создаёт топики при старте: он собирает все бёны
-     * {@link NewTopic} из контекста (single source of truth — здесь).
-     */
-    @Bean
-    public KafkaAdmin kafkaAdmin(
-            @Value("${spring.kafka.bootstrap-servers}") String bootstrapServers) {
-        KafkaAdmin admin = new KafkaAdmin(Map.of(
-                ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers));
-        // локальное изучение: брокер мог ещё подниматься — не роняем приложение
-        admin.setFatalIfBrokerNotAvailable(false);
-        return admin;
-    }
-
-    /** Топик событий заказа: 3 партиции, key = orderId. */
-    @Bean
-    public NewTopic ordersEventsTopic() {
-        return new NewTopic(KafkaConstants.ORDERS_EVENTS_TOPIC, EVENTS_PARTITIONS, REPLICATION);
-    }
-
-    /** Топик событий платежа: 3 партиции, key = orderId. */
-    @Bean
-    public NewTopic paymentsEventsTopic() {
-        return new NewTopic(KafkaConstants.PAYMENTS_EVENTS_TOPIC, EVENTS_PARTITIONS, REPLICATION);
-    }
-
-    /** DLT топик событий заказа (1 партиция, параллелизм не нужен). */
-    @Bean
-    public NewTopic ordersEventsDltTopic() {
-        return new NewTopic(KafkaConstants.ORDERS_EVENTS_DLT, 1, REPLICATION);
-    }
-
-    /** DLT топик событий платежа (1 партиция, параллелизм не нужен). */
-    @Bean
-    public NewTopic paymentsEventsDltTopic() {
-        return new NewTopic(KafkaConstants.PAYMENTS_EVENTS_DLT, 1, REPLICATION);
-    }
-
-    /** Этап 8: топик событий инвентаря (producer — inventory-service). */
-    @Bean
-    public NewTopic inventoryEventsTopic() {
-        return new NewTopic(KafkaConstants.INVENTORY_EVENTS_TOPIC, EVENTS_PARTITIONS, REPLICATION);
-    }
-
-    /** Этап 8: DLT топика событий инвентаря (1 партиция). */
-    @Bean
-    public NewTopic inventoryEventsDltTopic() {
-        return new NewTopic(KafkaConstants.INVENTORY_EVENTS_DLT, 1, REPLICATION);
-    }
 
     @Bean
     public KafkaTemplate<String, String> kafkaTemplate(ProducerFactory<String, String> producerFactory) {
@@ -138,12 +97,9 @@ public class KafkaConfig {
     /**
      * Producer: acks=all — запись подтверждена всеми влидерами/репликами.
      *
-     * <p>Этап 13: idempotent producer (app.mq.producer.idempotent, по
-     * умолчанию true) — enable.idempotence: внутренние retry'ы продюсера
-     * (потерянный ack, переподключение) не создают дублей: брокер
-     * дедуплицирует повторы по (producerId, partition, sequence).
-     * Для идемпотентности принудительно: acks=all и
-     * max.in.flight.requests.per.connection ≤ 5 (дефолт — ок).
+     * <p>Эталон (задачи 10/13): idempotent producer (app.mq.producer.*),
+     * max.block.ms=5000 (relay блокирует на send/ack),
+     * setTransactionIdPrefix("order-outbox-") — transaction-capable фабрика.
      */
     @Bean
     public ProducerFactory<String, String> kafkaProducerFactory(
@@ -154,9 +110,6 @@ public class KafkaConfig {
         props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
         props.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
         props.put(ProducerConfig.ACKS_CONFIG, "all");
-        // Этап 13: retry'ы внутри delivery.timeout (при идемпотентности
-        // дубли повторов отбрасывает брокер, поэтому retries может быть
-        // большим; фактически ограничено delivery-timeout)
         props.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG,
                 properties.getProducer().isIdempotent());
         props.put(ProducerConfig.RETRIES_CONFIG,
@@ -178,14 +131,8 @@ public class KafkaConfig {
     }
 
     /**
-     * Этап 13: transactional outbox — менеджер Kafka-транзакций.
-     *
-     * <p>transactional.id генерируется на КАЖДУЮ транзакцию заново
-     * (префикс + случайный суффикс, {@code setTransactionIdPrefix}): «зависшая»
-     * транзакция упавшего инстанса не fence'ит новые (broker сам abort'ит её
-     * по transaction.timeout.ms). Стабильный id на инстанс нужен для fencing
-     * конкурентных продюсеров — у нас relay единственный писатель outbox
-     * (один инстанс), так что не требуется.
+     * Этап 13: transactional outbox — менеджер Kafka-транзакций
+     * (задача 30, P5; нужен OutboxRelay через ObjectProvider).
      */
     @Bean
     public KafkaTransactionManager<String, String> kafkaTransactionManager(
@@ -208,6 +155,12 @@ public class KafkaConfig {
         return template;
     }
 
+    /**
+     * Consumer: ручное управление offset (enable.auto.commit=false +
+     * AckMode.MANUAL в container factory) — эталон задачи 13; read_committed
+     * — задача 13 (transactional outbox). Нужен saga-listener'ам (задача 19,
+     * P5).
+     */
     @Bean
     public ConsumerFactory<String, String> kafkaConsumerFactory(
             @Value("${spring.kafka.bootstrap-servers}") String bootstrapServers,
@@ -243,53 +196,26 @@ public class KafkaConfig {
         return factory;
     }
 
-    // ==================== Этап 8C: DLQ pipeline + replay ====================
+    // ==================== DLQ pipeline (эталон: задачи 14/24) ====================
 
-    /** Этап 9: метрики consumer'а (mq.consumer.*) — один экземпляр на сервис. */
+    /** Метрики consumer'а (mq.consumer.*) — один экземпляр на сервис; нужен бёнам pipeline. */
     @Bean
     public ConsumerMetrics consumerMetrics(MeterRegistry registry) {
         return new ConsumerMetrics(registry, "order-service");
     }
 
-    /** Этап 10: метрики saga-компенсаций (mq.saga.compensations). */
+    /** Метрики saga-компенсаций (mq.saga.compensations) — OrderService. */
     @Bean
     public com.example.mq.common.metrics.SagaMetrics sagaMetrics(MeterRegistry registry) {
         return new com.example.mq.common.metrics.SagaMetrics(registry, "order-service");
     }
 
-    /** Этап 9: метрики продюсера (mq.producer.messages.sent). */
-    @Bean
-    public ProducerMetrics producerMetrics(MeterRegistry registry) {
-        return new ProducerMetrics(registry, "order-service");
-    }
-
     /**
-     * Этап 9: лаг группы orders-group по payments.events (mq.consumer.lag —
-     * «consumer за сколько миллисекунд позади head'а»). Reader-only клиент
-     * KafkaLagSampler; работает только при включённом scheduling.
-     */
-    @Bean
-    public KafkaLagSampler paymentsEventsLagSampler(
-            @Value("${spring.kafka.bootstrap-servers}") String bootstrapServers,
-            ConsumerMetrics metrics) {
-        return new KafkaLagSampler(bootstrapServers, KafkaConstants.ORDERS_CONSUMER_GROUP,
-                Set.of(KafkaConstants.PAYMENTS_EVENTS_TOPIC), metrics);
-    }
-
-    /** Этап 9: лаг группы orders-inventory-group по inventory.events. */
-    @Bean
-    public KafkaLagSampler inventoryEventsLagSampler(
-            @Value("${spring.kafka.bootstrap-servers}") String bootstrapServers,
-            ConsumerMetrics metrics) {
-        return new KafkaLagSampler(bootstrapServers, KafkaConstants.ORDERS_INVENTORY_CONSUMER_GROUP,
-                Set.of(KafkaConstants.INVENTORY_EVENTS_TOPIC), metrics);
-    }
-
-    /**
-     * Одна общая линия обработки для всех listener'ов order-service.
-     * ДLT-топик задаётся на каждом вызове pipeline.toDlt? Нет: pipeline
-     * привязан к одному DLT, поэтому — два bean'а pipeline (по топикам),
-     * listener берёт свой через имя.
+     * Одна общая линия обработки для всех listener'ов order-service: два
+     * bean'а (по DLT-топикам), saga-listener'ы берут свой через @Qualifier
+     * (задача 19, P5). Класс KafkaConsumerPipeline — заглушка (задача 14):
+     * бён создаётся, первый вызов process/processVersioned бросит
+     * UnsupportedOperationException.
      */
     @Bean
     public KafkaConsumerPipeline paymentsEventsPipeline(KafkaTemplate<String, String> kafka,
@@ -316,36 +242,13 @@ public class KafkaConfig {
                 com.example.mq.common.contract.EventSchemaRegistry.defaultRegistry());
     }
 
-    /** Инспекция/replay DLT payments.events.dlt. */
-    @Bean(destroyMethod = "close")
-    public DlqReplayer paymentsEventsDltReplayer(
-            @Value("${spring.kafka.bootstrap-servers}") String bootstrapServers,
-            KafkaTemplate<String, String> kafka,
-            DlqMetrics metrics,
-            ObjectMapper objectMapper,
-            MqProperties properties) {
-        return new DlqReplayer(bootstrapServers, KafkaConstants.PAYMENTS_EVENTS_DLT, kafka,
-                metrics, objectMapper, properties.getConfirmTimeout());
-    }
-
-    /** Инспекция/replay DLT inventory.events.dlt. */
-    @Bean(destroyMethod = "close")
-    public DlqReplayer inventoryEventsDltReplayer(
-            @Value("${spring.kafka.bootstrap-servers}") String bootstrapServers,
-            KafkaTemplate<String, String> kafka,
-            DlqMetrics metrics,
-            ObjectMapper objectMapper,
-            MqProperties properties) {
-        return new DlqReplayer(bootstrapServers, KafkaConstants.INVENTORY_EVENTS_DLT, kafka,
-                metrics, objectMapper, properties.getConfirmTimeout());
-    }
-
-    // ==================== Этап 8F: outbox recovery + replay ====================
+    // ==================== outbox (задачи 17/28, P5) ====================
 
     /**
      * Метрики восстановления outbox (mq.outbox.*): gauge'и pending/failed
      * регистрируются сразу — supplier ходит в БД при каждом scrape, и
-     * «БД лежит» видно как null-значение метрики.
+     * «БД лежит» видно как null-значение метрики. Нужны OutboxRelay и
+     * OutboxRecoveryStatus.
      */
     @Bean
     public OutboxMetrics outboxMetrics(MeterRegistry registry, OutboxEntryRepository outbox) {
@@ -354,21 +257,6 @@ public class KafkaConfig {
         metrics.registerPendingGauge(() -> safeOutboxCount(outbox, OutboxStatus.PENDING));
         metrics.registerFailedGauge(() -> safeOutboxCount(outbox, OutboxStatus.FAILED));
         return metrics;
-    }
-
-    /**
-     * Replay необработанных outbox-записей (POST /internal/outbox/replay).
-     * Отдельный bean (не @Component) — чтобы зависимость от OutboxMetrics
-     * была явно в Kafka-конфигурации; работает параллельно с relay
-     * (гонка -> at-least-once -> идемпотентность consumer'а, этап 6).
-     */
-    @Bean
-    public OutboxReplayer outboxReplayer(OutboxEntryRepository outbox,
-                                         OrderEventSender sender,
-                                         ObjectMapper objectMapper,
-                                         OutboxProperties properties,
-                                         OutboxMetrics outboxMetrics) {
-        return new OutboxReplayer(outbox, sender, objectMapper, properties, outboxMetrics);
     }
 
     /** БД может быть недоступна в момент scrape — gauge возвращает null. */

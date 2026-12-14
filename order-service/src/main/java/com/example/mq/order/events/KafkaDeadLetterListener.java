@@ -1,73 +1,41 @@
 package com.example.mq.order.events;
 
-import com.example.mq.common.KafkaConstants;
-import com.example.mq.common.observation.CorrelationContext;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
-import org.apache.kafka.common.header.Header;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
-import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.kafka.support.Acknowledgment;
 import org.springframework.stereotype.Component;
 
-import java.nio.charset.StandardCharsets;
-
 /**
- * Подслушивает DLT-топики order-service:
- * <ul>
- *   <li>{@code payments.events.dlt} (этап 5): мёртвые PaymentCompleted /
- *       PaymentRefunded;</li>
- *   <li>{@code inventory.events.dlt} (этап 8): мёртвые InventoryReserved /
- *       InventoryFailed.</li>
- * </ul>
- * Логирование (аналог DeadLetterListener из RabbitMQ-этапа 3): сообщения
- * сюда не возвращаются — DLT конечная точка (нет бесконечного retry).
+ * ЗАГЛУШКА (ветка learn, P4): наблюдатель за DLT order-service вырезан —
+ * вернётся в задаче 14 (DLT: где сообщения, почему туда попали).
+ *
+ * <p>Эталон (тег reference/v1.0):
+ * <pre>git show reference/v1.0:order-service/src/main/java/com/example/mq/order/events/KafkaDeadLetterListener.java</pre>
+ *
+ * <p>Было в эталоне: два @KafkaListener'а (group orders-group /
+ * orders-inventory-group, ack — только после записи лога):
+ * payments.events.dlt и inventory.events.dlt — запись ERROR-лога с
+ * заголовками DLT (причина, eventId, key) для оператора; бизнес-действия
+ * нет (replay — через /internal/dlq, задача 28).
+ *
+ * <p>Методы сохраняют эталонные сигнатуры; @KafkaListener снят, поэтому
+ * container на DLT-топики не поднимается и bean не потребляет сообщения.
  */
 @Component
 @ConditionalOnProperty(prefix = "app.kafka", name = "enabled", havingValue = "true")
 public class KafkaDeadLetterListener {
 
-    private static final Logger log = LoggerFactory.getLogger(KafkaDeadLetterListener.class);
-
-    @KafkaListener(topics = KafkaConstants.PAYMENTS_EVENTS_DLT,
-            groupId = "orders-dlt-group",
-            containerFactory = "kafkaListenerContainerFactory")
-    public void onPaymentsDeadLetter(ConsumerRecord<String, String> record, Acknowledgment ack) {
-        // Этап 9: correlationId в MDC — строка DLQ-лога получает [cid:...]
-        CorrelationContext.begin(CorrelationContext.fromKafka(record.headers(), record.value()));
-        try {
-            log.error("Kafka DLT: dead payment event in {} (key={}, source={}, reason={}): {}",
-                    record.topic(), record.key(),
-                    header(record, KafkaConstants.DL_SOURCE_TOPIC_HEADER),
-                    header(record, KafkaConstants.DL_REASON_HEADER),
-                    record.value());
-            ack.acknowledge();
-        } finally {
-            CorrelationContext.end();
-        }
+    /** DLT платежей: payments.events.dlt (producer — payment-service). */
+    public void onPaymentsDeadLetter(ConsumerRecord<String, String> record,
+                                     Acknowledgment ack) {
+        throw new UnsupportedOperationException(
+                "задача 14: @KafkaListener на payments.events.dlt — ERROR-лог записей DLT");
     }
 
-    /** Этап 8: мёртвые saga-события инвентаря. */
-    @KafkaListener(topics = KafkaConstants.INVENTORY_EVENTS_DLT,
-            groupId = KafkaConstants.INVENTORY_DLT_ORDER_GROUP,
-            containerFactory = "kafkaListenerContainerFactory")
-    public void onInventoryDeadLetter(ConsumerRecord<String, String> record, Acknowledgment ack) {
-        CorrelationContext.begin(CorrelationContext.fromKafka(record.headers(), record.value()));
-        try {
-            log.error("Kafka DLT: dead inventory event in {} (key={}, source={}, reason={}): {}",
-                    record.topic(), record.key(),
-                    header(record, KafkaConstants.DL_SOURCE_TOPIC_HEADER),
-                    header(record, KafkaConstants.DL_REASON_HEADER),
-                    record.value());
-            ack.acknowledge();
-        } finally {
-            CorrelationContext.end();
-        }
-    }
-
-    private static String header(ConsumerRecord<String, String> record, String name) {
-        Header header = record.headers().lastHeader(name);
-        return header == null ? null : new String(header.value(), StandardCharsets.UTF_8);
+    /** DLT инвентаря: inventory.events.dlt (producer — inventory-service). */
+    public void onInventoryDeadLetter(ConsumerRecord<String, String> record,
+                                      Acknowledgment ack) {
+        throw new UnsupportedOperationException(
+                "задача 14: @KafkaListener на inventory.events.dlt — ERROR-лог записей DLT");
     }
 }
