@@ -54,6 +54,19 @@ public final class TestPostgres implements AutoCloseable {
         return start("appdb");
     }
 
+    /**
+     * Поднять контейнер с базой {@code databaseName} и init-скриптом
+     * (classpath-ресурс: доп. БД для E2E, {@code test-postgres-init.sql}).
+     */
+    public static TestPostgres start(String databaseName, String initScript) {
+        PostgreSQLContainer<?> c =
+                new PostgreSQLContainer<>(IMAGE)
+                        .withDatabaseName(databaseName)
+                        .withInitScript(initScript);
+        c.start();
+        return new TestPostgres(c, databaseName);
+    }
+
     /** JDBC URL созданной базы. */
     public String jdbcUrl() {
         return container.getJdbcUrl();
