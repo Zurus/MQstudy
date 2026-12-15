@@ -140,6 +140,15 @@
             <plugin>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-maven-plugin</artifactId>
+                <configuration>
+                    <!--
+                        Исполняемый jar получает суффикс -exec, чтобы «обычный» jar
+                        оставался пригодным для использования как зависимость
+                        (тестовый модуль tasks поднимает order-service в
+                        интеграционных тестах заданий).
+                    -->
+                    <classifier>exec</classifier>
+                </configuration>
             </plugin>
         </plugins>
     </build>

@@ -42,6 +42,9 @@
              JDBC sink в Postgres), offsets, DLQ, at-least-once + upsert =
              effectively-once, мониторинг (REST API 8083) -->
         <module>connect-lab</module>
+        <!-- P6 (ветка learn): тестовый модуль заданий (TaskNN...Test,
+             Testcontainers + живые Spring-контексты сервисов) -->
+        <module>tasks</module>
     </modules>
 
     <properties>
