@@ -67,4 +67,30 @@ public final class TestProps {
         args.addAll(List.of(extra));
         return args.toArray(new String[0]);
     }
+
+    /** {@code @DynamicPropertySource}: Testcontainers-Kafka + Kafka-режим. */
+    public static void kafka(DynamicPropertyRegistry registry, TestKafkaBroker broker) {
+        registry.add("app.kafka.enabled", () -> "true");
+        registry.add("app.rabbitmq.enabled", () -> "false");
+        registry.add("spring.kafka.bootstrap-servers", broker::bootstrapServers);
+    }
+
+    /** Аргументы {@link ServiceApps#start}: Kafka-брокер + Kafka-режим (+ доп. свойства). */
+    public static String[] kafkaArgs(TestKafkaBroker broker, String... extra) {
+        List<String> args = new ArrayList<>(List.of(
+                "--app.kafka.enabled=true",
+                "--app.rabbitmq.enabled=false",
+                "--spring.kafka.bootstrap-servers=" + broker.bootstrapServers()));
+        args.addAll(List.of(extra));
+        return args.toArray(new String[0]);
+    }
+
+    /** Аргументы {@link ServiceApps#start}: база + Kafka-брокер (+ доп. свойства). */
+    public static String[] dbAndKafkaArgs(TestPostgres pg, String database,
+                                          TestKafkaBroker broker, String... extra) {
+        List<String> args = new ArrayList<>(List.of(dbArgs(pg, database)));
+        args.addAll(List.of(kafkaArgs(broker)));
+        args.addAll(List.of(extra));
+        return args.toArray(new String[0]);
+    }
 }

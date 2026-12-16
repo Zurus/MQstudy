@@ -21,6 +21,7 @@ public final class TaskContainers {
 
     private static TestPostgres PG;
     private static TestRabbitBroker RABBIT;
+    private static TestKafkaBroker KAFKA;
 
     private TaskContainers() {
     }
@@ -49,6 +50,14 @@ public final class TaskContainers {
         return RABBIT;
     }
 
+    /** Общий Kafka (KRaft, одиночный брокер). */
+    public static synchronized TestKafkaBroker kafka() {
+        if (KAFKA == null) {
+            KAFKA = TestKafkaBroker.start();
+        }
+        return KAFKA;
+    }
+
     /** Остановить контейнеры (вызвать в {@code @AfterAll} класса теста). */
     public static synchronized void close() {
         if (RABBIT != null) {
@@ -58,6 +67,10 @@ public final class TaskContainers {
         if (PG != null) {
             PG.close();
             PG = null;
+        }
+        if (KAFKA != null) {
+            KAFKA.close();
+            KAFKA = null;
         }
     }
 }
