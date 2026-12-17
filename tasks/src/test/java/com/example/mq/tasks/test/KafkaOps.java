@@ -103,6 +103,26 @@ public final class KafkaOps {
     }
 
     /**
+     * Отправить запись с явными заголовками (партиция — по key, как у
+     * сервисных publisher'ов).
+     */
+    public static RecordMetadata send(Producer<String, String> producer,
+                                      String topic, String key, String value,
+                                      Map<String, String> headers) {
+        ProducerRecord<String, String> record = new ProducerRecord<>(topic, key, value);
+        if (headers != null) {
+            headers.forEach((name, v) ->
+                    record.headers().add(name, v == null ? null : v.getBytes(StandardCharsets.UTF_8)));
+        }
+        try {
+            return producer.send(record).get(10, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            throw new IllegalStateException(
+                    "не удалось отправить запись в " + topic, e);
+        }
+    }
+
+    /**
      * Отправить запись в ЯВНУЮ партицию с явными заголовками
      * (poison-записи, «следующая запись той же партиции» и т.п.).
      */
