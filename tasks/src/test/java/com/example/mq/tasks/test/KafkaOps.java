@@ -1,5 +1,6 @@
 package com.example.mq.tasks.test;
 
+import com.example.mq.common.KafkaConstants;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.ConsumerGroupDescription;
 import org.apache.kafka.clients.admin.MemberDescription;
@@ -8,6 +9,7 @@ import org.apache.kafka.clients.admin.OffsetSpec;
 import org.apache.kafka.clients.admin.TopicDescription;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.Producer;
@@ -22,6 +24,7 @@ import org.apache.kafka.common.serialization.StringSerializer;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -332,5 +335,61 @@ public final class KafkaOps {
             return null;
         }
         return new String(header.value(), StandardCharsets.UTF_8);
+    }
+
+    /**
+     * Есть ли в теме запись с заданным key и x-event-type (poll на данном
+     * consumer'е до ~3 с; для {@link Wait#untilTrue}).
+     */
+    public static boolean hasEvent(KafkaConsumer<String, String> consumer, String topic,
+                                   String type, String key) {
+        consumer.subscribe(List.of(topic));
+        long deadline = System.nanoTime() + Duration.ofSeconds(3).toNanos();
+        while (System.nanoTime() < deadline) {
+            for (ConsumerRecord<String, String> record : consumer.poll(Duration.ofMillis(300))) {
+                if (key.equals(record.key())
+                        && type.equals(header(record, KafkaConstants.EVENT_TYPE_HEADER))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Прочитать ВСЕ записи темы (с начала, собственный reader) до «успокоения»:
+     * нет новых записей ~1 с подряд или исчерпан {@code maxWait}. Для ассертов
+     * «ровно N» — возможные дубли к этому моменту уже опубликованы.
+     */
+    public static List<ConsumerRecord<String, String>> readAllSettled(String bootstrap, String topic,
+                                                                      String groupId, Duration maxWait) {
+        try (KafkaConsumer<String, String> consumer = consumer(bootstrap, groupId)) {
+            consumer.subscribe(List.of(topic));
+            List<ConsumerRecord<String, String>> all = new ArrayList<>();
+            long deadline = System.nanoTime() + maxWait.toNanos();
+            while (System.nanoTime() < deadline) {
+                ConsumerRecords<String, String> batch = consumer.poll(Duration.ofMillis(500));
+                for (ConsumerRecord<String, String> record : batch) {
+                    all.add(record);
+                }
+                if (batch.isEmpty()) {
+                    try {
+                        Thread.sleep(1000); // «успокоение»: даём дублям появиться
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                    ConsumerRecords<String, String> second =
+                            consumer.poll(Duration.ofMillis(500));
+                    for (ConsumerRecord<String, String> record : second) {
+                        all.add(record); // вторая партия тоже в результат
+                    }
+                    if (second.isEmpty()) {
+                        break;
+                    }
+                }
+            }
+            return all;
+        }
     }
 }
