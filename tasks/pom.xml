@@ -65,6 +65,61 @@
             <scope>test</scope>
         </dependency>
 
+        <!--
+            Учебные лабораторные модули (задачи 30-38): тесты P11 поднимают
+            их lab-классы (PlainConsumerScenarios, LoadScenarios/LoadRunner,
+            SecureKafkaCluster/SecureRabbitCluster, AnalyticsTopology/StreamsManager,
+            ConnectScenarios/ConnectRestClient) против Testcontainers-инфраструктуры
+            в модуле tasks.
+        -->
+        <dependency>
+            <groupId>com.example.mq</groupId>
+            <artifactId>exactly-once-lab</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.example.mq</groupId>
+            <artifactId>load-lab</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.example.mq</groupId>
+            <artifactId>security-lab</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <!-- test-jar: SecureKafkaCluster/SecureRabbitCluster/TlsKit живут в
+             src/test security-lab (как и в эталоне) -->
+        <dependency>
+            <groupId>com.example.mq</groupId>
+            <artifactId>security-lab</artifactId>
+            <version>${project.version}</version>
+            <classifier>tests</classifier>
+            <type>test-jar</type>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.example.mq</groupId>
+            <artifactId>analytics-service</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.example.mq</groupId>
+            <artifactId>connect-lab</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+
+        <!-- JDBC-драйвер (Sql/Task38: прямые SQL-проверки) -->
+        <dependency>
+            <groupId>org.postgresql</groupId>
+            <artifactId>postgresql</artifactId>
+            <scope>test</scope>
+        </dependency>
+
         <!-- Тестовый фреймворк (JUnit 5, AssertJ, TestRestTemplate, Awaitility — из Boot BOM) -->
         <dependency>
             <groupId>org.springframework.boot</groupId>

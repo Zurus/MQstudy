@@ -69,15 +69,15 @@ scripts\run-task.cmd N                # то же самое, по номеру 
 | 27 | Backpressure | `Task27Test` | `task27` | `mvn test -Dgroups=task27 -pl tasks` | 🔴 красный / ⚪ skipped (без Docker) | 🟢 зелёный |
 | 28 | Recovery (DLT replay, Outbox replay, Recovery endpoint) | `Task28Test` | `task28` | `mvn test -Dgroups=task28 -pl tasks` | 🔴 красный / ⚪ skipped (без Docker) | 🟢 зелёный |
 | 29 | Финальный учебный инцидент | `Task29Test` | `task29` | `mvn test -Dgroups=task29 -pl tasks` | 🔴 красный / ⚪ skipped (без Docker) | 🟢 зелёный |
-| 30 | Idempotent producer + transactional outbox | `Task30Test` (создать в P11) | `task30` | `mvn test -Dgroups=task30 -pl tasks` | ⬜ тест ещё не создан (P11) | 🟢 зелёный |
-| 31 | Delivery Semantics Lab (4 режима × crash) | `Task31Test` (создать в P11) | `task31` | `mvn test -Dgroups=task31 -pl tasks` | ⬜ тест ещё не создан (P11) | 🟢 зелёный |
-| 32 | Rate Limiter + Circuit Breaker | `Task32Test` (создать в P11) | `task32` | `mvn test -Dgroups=task32 -pl tasks` | ⬜ тест ещё не создан (P11) | 🟢 зелёный |
-| 33 | Load (N ордеров -> lag=0, drain) | `Task33Test` (создать в P11) | `task33` | `mvn test -Dgroups=task33 -pl tasks` | ⬜ тест ещё не создан (P11) | 🟢 зелёный |
-| 34 | Security: Auth (SASL/ACL + vhost/permissions) | `Task34Test` (создать в P11) | `task34` | `mvn test -Dgroups=task34 -pl tasks` | ⬜ тест ещё не создан (P11) | 🟢 зелёный |
-| 35 | Security: TLS + Fault Tolerance (RF=3, quorum) | `Task35Test` (создать в P11) | `task35` | `mvn test -Dgroups=task35 -pl tasks` | ⬜ тест ещё не создан (P11) | 🟢 зелёный |
-| 36 | Kafka Streams: агрегация (stateful) | `Task36Test` (создать в P11) | `task36` | `mvn test -Dgroups=task36 -pl tasks` | ⬜ тест ещё не создан (P11) | 🟢 зелёный |
-| 37 | Kafka Streams: окна (tumbling) + late | `Task37Test` (создать в P11) | `task37` | `mvn test -Dgroups=task37 -pl tasks` | ⬜ тест ещё не создан (P11) | 🟢 зелёный |
-| 38 | Kafka Connect (source/sink, DLQ, pause/resume) | `Task38Test` (создать в P11) | `task38` | `mvn test -Dgroups=task38 -pl tasks` | ⬜ тест ещё не создан (P11) | 🟢 зелёный |
+| 30 | Idempotent producer + transactional outbox | `Task30Test` | `task30` | `mvn test -Dgroups=task30 -pl tasks` | ⚪ skipped (Docker/@Disabled) | 🟢 зелёный |
+| 31 | Delivery Semantics Lab (4 режима × crash) | `Task31Test` | `task31` | `mvn test -Dgroups=task31 -pl tasks` | ⚪ skipped (Docker/@Disabled) | 🟢 зелёный |
+| 32 | Rate Limiter + Circuit Breaker | `Task32Test` | `task32` | `mvn test -Dgroups=task32 -pl tasks` | ⚪ skipped (@Disabled; без Docker) | 🟢 зелёный |
+| 33 | Load (N ордеров -> lag=0, drain) | `Task33Test` | `task33` | `mvn test -Dgroups=task33 -pl tasks` | ⚪ skipped (Docker/@Disabled) | 🟢 зелёный |
+| 34 | Security: Auth (SASL/ACL + vhost/permissions) | `Task34Test` | `task34` | `mvn test -Dgroups=task34 -pl tasks` | ⚪ skipped (Docker/@Disabled) | 🟢 зелёный |
+| 35 | Security: TLS + Fault Tolerance (RF=3, quorum) | `Task35Test` | `task35` | `mvn test -Dgroups=task35 -pl tasks` | ⚪ skipped (Docker/@Disabled) | 🟢 зелёный |
+| 36 | Kafka Streams: агрегация (stateful) | `Task36Test` | `task36` | `mvn test -Dgroups=task36 -pl tasks` | ⚪ skipped (Docker/@Disabled) | 🟢 зелёный |
+| 37 | Kafka Streams: окна (tumbling) + late | `Task37Test` | `task37` | `mvn test -Dgroups=task37 -pl tasks` | ⚪ skipped (Docker/@Disabled) | 🟢 зелёный |
+| 38 | Kafka Connect (source/sink, DLQ, pause/resume) | `Task38Test` | `task38` | `mvn test -Dgroups=task38 -pl tasks` | ⚪ skipped (Docker/@Disabled) | 🟢 зелёный |
 
 Мета-задачи (написать IT с нуля): `Task14MetaTest`, `Task21MetaTest`, `Task29MetaTest` — тег `meta`.
 
